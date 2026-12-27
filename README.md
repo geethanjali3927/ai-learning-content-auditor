@@ -42,6 +42,8 @@ For a local Streamlit Secrets alternative, create `.streamlit\secrets.toml` (nev
 ```toml
 GEMINI_API_KEY = "paste-your-key-here"
 GEMINI_MODEL = "gemini-flash-latest"
+GEMINI_RPM_LIMIT = 5
+GEMINI_RPD_LIMIT = 20
 ```
 
 ## Run
@@ -62,11 +64,34 @@ Open the local URL printed by Streamlit. The multi-page navigation appears in th
    ```toml
    GEMINI_API_KEY = "paste-your-key-here"
    GEMINI_MODEL = "gemini-flash-latest"
+   GEMINI_RPM_LIMIT = 5
+   GEMINI_RPD_LIMIT = 20
    ```
 
 5. Deploy. Streamlit builds the dependencies from `requirements.txt` and displays a public `*.streamlit.app` URL when the app is ready. Save that URL; it works without VS Code or your laptop running.
 
 Streamlit Secrets take precedence over environment variables, so a stale environment value cannot override the Cloud secret. Locally, `.env` is used when no Streamlit Secret is set. The Run Audit page includes **Test Gemini Connection**, which checks model availability for the configured API key and sends a minimal JSON request. Errors show a sanitized HTTP status and provider message; API keys and document text are not logged.
+
+### Gemini free-tier quota and request optimization
+
+Set `GEMINI_MODEL` in Streamlit Secrets to any `generateContent` model enabled for
+your API project. The installed model-list endpoint can establish model access,
+but it does not report free-tier quotas. Google says limits vary by model and
+project; check the project's current RPM/RPD in [AI Studio rate limits](https://aistudio.google.com/rate-limit)
+before switching models. This app defaults to the observed 5 requests/minute and
+20 requests/day and blocks additional app requests at those caps. A daily quota
+429 is recorded and prevents further requests for the remainder of that
+Pacific-time day.
+
+Claims are extracted in bounded batches. TF-IDF retrieval and related-claim
+candidate selection are local. Claims sharing the same retrieved evidence are
+verified together, related cross-document pairs are compared in batches, and
+successful verifications are cached by model, claim, and exact evidence.
+Completed and failed audit history records the number of GenerateContent
+requests actually reserved for that audit (including retries); cached results
+do not add requests. A small audit typically needs one extraction request and
+one batched verification request, plus one consistency request when comparable
+cross-document claim pairs exist.
 
 Do not put secrets into GitHub, source files, logs, or screenshots.
 

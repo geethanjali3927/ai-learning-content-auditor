@@ -1,12 +1,18 @@
+import hashlib
 import json
 import logging
 import uuid
 from datetime import datetime, timezone
 
 import database
-from ai_verifier import GeminiClient, format_gemini_error, gemini_error_details, verify_claim
+from ai_verifier import (
+    GeminiClient,
+    format_gemini_error,
+    gemini_error_details,
+    verify_claims_batch,
+)
 from claim_extractor import CLAIM_RESPONSE_JSON_SCHEMA, SYSTEM_PROMPT, parse_claim_response
-from consistency_checker import classify_contradiction, find_related_claim_pairs
+from consistency_checker import classify_contradictions_batch, find_related_claim_pairs
 from database import fetch_all, get_connection
 from retrieval_engine import ReferenceChunk, RetrievalEngine
 from config import RETRIEVAL_THRESHOLD
@@ -16,6 +22,9 @@ logger = logging.getLogger(__name__)
 
 MAX_CLAIM_BATCH_SEGMENTS = 8
 MAX_CLAIM_BATCH_CHARS = 6000
+MAX_VERIFICATION_BATCH_CLAIMS = 8
+MAX_VERIFICATION_BATCH_CHARS = 16000
+MAX_CONSISTENCY_BATCH_PAIRS = 20
 
 
 class ClaimExtractionError(RuntimeError):
@@ -59,6 +68,35 @@ def _build_claim_batches(
             current_chars += len(part)
     if current_batch:
         batches.append(current_batch)
+    return batches
+
+
+def _verification_cache_key(model: str, statement: str, evidence: list[dict]) -> str:
+    canonical = json.dumps(
+        {"version": 1, "model": model, "statement": statement, "evidence": evidence},
+        ensure_ascii=False,
+        sort_keys=True,
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _build_verification_batches(entries: list[dict]) -> list[list[dict]]:
+    batches = []
+    current = []
+    current_chars = 0
+    for entry in entries:
+        entry_chars = len(json.dumps(entry, ensure_ascii=False))
+        if current and (
+            len(current) >= MAX_VERIFICATION_BATCH_CLAIMS
+            or current_chars + entry_chars > MAX_VERIFICATION_BATCH_CHARS
+        ):
+            batches.append(current)
+            current = []
+            current_chars = 0
+        current.append(entry)
+        current_chars += entry_chars
+    if current:
+        batches.append(current)
     return batches
 
 
@@ -200,12 +238,12 @@ def run_audit(document_ids: list[str]) -> str:
             "Please check document extraction."
         )
 
-    client = GeminiClient()
-    if not client.client:
-        raise RuntimeError("GEMINI_API_KEY is not configured.")
     audit_id = uuid.uuid4().hex
     created = datetime.now(timezone.utc).isoformat()
     all_claims = []
+    client = GeminiClient(audit_id=audit_id)
+    if not client.client:
+        raise RuntimeError("GEMINI_API_KEY is not configured.")
     with get_connection() as connection:
         connection.execute(
             "INSERT INTO audits(audit_id,created_date,status,documents_analyzed,reference_snapshot,total_claims)"
@@ -234,7 +272,8 @@ def run_audit(document_ids: list[str]) -> str:
                     connection.commit()
                 saved_claim_count += 1
 
-        saved_finding_count = 0
+        verification_inputs = []
+        evidence_by_claim = {}
         for claim in all_claims:
             matches = reference_engine.retrieve(claim["original_statement"], RETRIEVAL_THRESHOLD)
             logger.info(
@@ -245,14 +284,94 @@ def run_audit(document_ids: list[str]) -> str:
             )
             evidence = [
                 {
+                    "evidence_id": f"E{index + 1}",
                     "filename": chunk.filename,
                     "location_type": chunk.location_type,
                     "location_number": chunk.location_number,
                     "text": chunk.text,
                 }
-                for chunk, _ in matches
+                for index, (chunk, _) in enumerate(matches)
             ]
-            verification = verify_claim(client, claim["original_statement"], evidence)
+            evidence_by_claim[claim["claim_id"]] = evidence
+            if evidence:
+                verification_inputs.append({
+                    "claim_id": claim["claim_id"],
+                    "statement": claim["original_statement"],
+                    "evidence": evidence,
+                })
+
+        cached_results = {}
+        uncached_inputs = []
+        cache_keys = {}
+        for entry in verification_inputs:
+            cache_key = _verification_cache_key(
+                client.model,
+                entry["statement"],
+                entry["evidence"],
+            )
+            cache_keys[entry["claim_id"]] = cache_key
+            cached = fetch_all(
+                "SELECT result_json FROM verification_cache WHERE cache_key=? AND model=?",
+                (cache_key, client.model),
+            )
+            if cached:
+                cached_results[entry["claim_id"]] = json.loads(cached[0]["result_json"])
+            else:
+                uncached_inputs.append(entry)
+
+        deduplicated_inputs = []
+        uncached_by_key = {}
+        for entry in uncached_inputs:
+            cache_key = cache_keys[entry["claim_id"]]
+            representative = uncached_by_key.get(cache_key)
+            if representative is None:
+                uncached_by_key[cache_key] = entry
+                deduplicated_inputs.append(entry)
+            else:
+                entry["duplicate_of"] = representative["claim_id"]
+
+        verification_results = dict(cached_results)
+        for batch in _build_verification_batches(deduplicated_inputs):
+            verification_results.update(verify_claims_batch(client, batch))
+        for entry in uncached_inputs:
+            if entry["claim_id"] not in verification_results:
+                verification_results[entry["claim_id"]] = verification_results[
+                    entry["duplicate_of"]
+                ]
+
+        for claim_id, result in verification_results.items():
+            cache_key = cache_keys[claim_id]
+            with get_connection() as connection:
+                connection.execute(
+                    "INSERT OR REPLACE INTO verification_cache"
+                    "(cache_key,model,result_json,updated_at) VALUES(?,?,?,?)",
+                    (
+                        cache_key,
+                        client.model,
+                        json.dumps(result, ensure_ascii=False),
+                        datetime.now(timezone.utc).isoformat(),
+                    ),
+                )
+                connection.commit()
+
+        saved_finding_count = 0
+        for claim in all_claims:
+            verification = verification_results.get(claim["claim_id"])
+            if verification is None:
+                verification = {
+                    "classification": "Insufficient Evidence",
+                    "severity": "Medium",
+                    "explanation": (
+                        "No sufficiently relevant approved reference passage was retrieved."
+                    ),
+                    "suggested_correction": None,
+                    "evidence_ids": [],
+                }
+            cited_ids = set(verification.get("evidence_ids", []))
+            evidence = [
+                item for item in evidence_by_claim.get(claim["claim_id"], [])
+                if item["evidence_id"] in cited_ids
+            ]
             finding_id = uuid.uuid4().hex
             evidence_json = json.dumps(evidence, ensure_ascii=False)
             with get_connection() as connection:
@@ -268,8 +387,16 @@ def run_audit(document_ids: list[str]) -> str:
                 connection.commit()
             saved_finding_count += 1
 
-        for left, right, _ in find_related_claim_pairs(all_claims):
-            comparison = classify_contradiction(client, left["original_statement"], right["original_statement"])
+        related_pairs = find_related_claim_pairs(all_claims)
+        consistency_results = []
+        for pair_start in range(0, len(related_pairs), MAX_CONSISTENCY_BATCH_PAIRS):
+            pair_batch = related_pairs[
+                pair_start:pair_start + MAX_CONSISTENCY_BATCH_PAIRS
+            ]
+            consistency_results.extend(
+                classify_contradictions_batch(client, pair_batch)
+            )
+        for (left, right, _), comparison in zip(related_pairs, consistency_results):
             if comparison["contradictory"]:
                 finding_id = uuid.uuid4().hex
                 with get_connection() as connection:
@@ -287,10 +414,16 @@ def run_audit(document_ids: list[str]) -> str:
                     connection.commit()
                 saved_finding_count += 1
 
+        request_count = database.gemini_requests_for_audit(audit_id)
         with get_connection() as connection:
             connection.execute(
-                "UPDATE audits SET status='Completed', total_claims=? WHERE audit_id=?",
-                (len(all_claims), audit_id),
+                "UPDATE audits SET status='Completed', total_claims=?, api_request_count=? "
+                "WHERE audit_id=?",
+                (
+                    len(all_claims),
+                    request_count,
+                    audit_id,
+                ),
             )
             connection.commit()
         logger.info(
@@ -303,7 +436,15 @@ def run_audit(document_ids: list[str]) -> str:
         )
         return audit_id
     except Exception as exc:
+        request_count = database.gemini_requests_for_audit(audit_id)
         with get_connection() as connection:
-            connection.execute("UPDATE audits SET status=? WHERE audit_id=?", (f"Failed: {exc}", audit_id))
+            connection.execute(
+                "UPDATE audits SET status=?, api_request_count=? WHERE audit_id=?",
+                (
+                    f"Failed: {exc}",
+                    request_count,
+                    audit_id,
+                ),
+            )
             connection.commit()
         raise

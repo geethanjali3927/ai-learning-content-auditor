@@ -20,7 +20,7 @@ import database
 import document_processor
 import report_generator
 from ai_verifier import GeminiClient, GeminiRequestError, verify_claim
-from consistency_checker import classify_contradiction
+from consistency_checker import classify_contradiction, classify_contradictions_batch
 from retrieval_engine import ReferenceChunk, RetrievalEngine
 
 
@@ -106,7 +106,10 @@ class RetrievalAndClaimTests(unittest.TestCase):
     def test_gemini_timeout_is_configured_on_client(self):
         sdk_client = Mock()
         sdk_client.models.generate_content.return_value = SimpleNamespace(text="[]")
-        with patch("ai_verifier.genai.Client", return_value=sdk_client) as client_factory:
+        with (
+            patch("ai_verifier.genai.Client", return_value=sdk_client) as client_factory,
+            patch("database.reserve_gemini_request", return_value=0),
+        ):
             client = GeminiClient(api_key="test-key", model="test-model")
             self.assertEqual(client.generate_json("return json"), [])
 
@@ -132,7 +135,10 @@ class RetrievalAndClaimTests(unittest.TestCase):
         )
         sdk_client = SimpleNamespace(models=models_api)
 
-        with patch("ai_verifier.genai.Client", return_value=sdk_client):
+        with (
+            patch("ai_verifier.genai.Client", return_value=sdk_client),
+            patch("database.reserve_gemini_request", return_value=0),
+        ):
             client = GeminiClient(api_key="test-key", model="gemini-flash-latest")
             available_model = client.test_connection()
 
@@ -155,7 +161,10 @@ class RetrievalAndClaimTests(unittest.TestCase):
         ]
         sdk_client = SimpleNamespace(models=models_api)
 
-        with patch("ai_verifier.genai.Client", return_value=sdk_client):
+        with (
+            patch("ai_verifier.genai.Client", return_value=sdk_client),
+            patch("database.reserve_gemini_request", return_value=0),
+        ):
             client = GeminiClient(api_key="test-key", model="gemini-flash-latest")
             with self.assertRaisesRegex(GeminiRequestError, "not available") as raised:
                 client.test_connection()
@@ -176,7 +185,10 @@ class RetrievalAndClaimTests(unittest.TestCase):
         models_api.generate_content.side_effect = api_error
         sdk_client = SimpleNamespace(models=models_api)
 
-        with patch("ai_verifier.genai.Client", return_value=sdk_client):
+        with (
+            patch("ai_verifier.genai.Client", return_value=sdk_client),
+            patch("database.reserve_gemini_request", return_value=0),
+        ):
             client = GeminiClient(api_key=fake_key, model="gemini-flash-latest")
             with self.assertRaises(GeminiRequestError) as raised:
                 client.test_connection()
@@ -186,18 +198,129 @@ class RetrievalAndClaimTests(unittest.TestCase):
         self.assertIn("[REDACTED]", str(raised.exception))
         models_api.generate_content.assert_called_once()
 
+    def test_daily_quota_429_is_not_retried_and_is_marked_for_the_day(self):
+        api_error = errors.APIError(
+            429,
+            {"error": {
+                "message": "Free tier requests per day limit exceeded.",
+                "status": "RESOURCE_EXHAUSTED",
+            }},
+        )
+        sdk_client = Mock()
+        sdk_client.models.generate_content.side_effect = api_error
+        with (
+            patch("ai_verifier.genai.Client", return_value=sdk_client),
+            patch("database.reserve_gemini_request", return_value=0),
+            patch("database.mark_gemini_daily_quota_exhausted") as mark_exhausted,
+        ):
+            client = GeminiClient(api_key="test-key", model="test-model")
+            with self.assertRaises(GeminiRequestError) as raised:
+                client.generate_json("return JSON")
+
+        self.assertTrue(raised.exception.daily_quota_exhausted)
+        sdk_client.models.generate_content.assert_called_once()
+        mark_exhausted.assert_called_once()
+
     def test_truncated_gemini_response_is_reported_without_parsing_partial_json(self):
         sdk_client = Mock()
         sdk_client.models.generate_content.return_value = SimpleNamespace(
             text='[{"original_statement":',
             candidates=[SimpleNamespace(finish_reason=types.FinishReason.MAX_TOKENS)],
         )
-        with patch("ai_verifier.genai.Client", return_value=sdk_client):
+        with (
+            patch("ai_verifier.genai.Client", return_value=sdk_client),
+            patch("database.reserve_gemini_request", return_value=0),
+        ):
             client = GeminiClient(api_key="test-key", model="test-model")
             with self.assertRaisesRegex(GeminiRequestError, "truncated"):
                 client.generate_json("return json", max_output_tokens=16)
 
         sdk_client.models.generate_content.assert_called_once()
+
+    def test_batch_verification_uses_one_api_request_for_multiple_claims(self):
+        entries = [
+            {
+                "claim_id": "claim-1",
+                "statement": "S3 stores objects in buckets.",
+                "evidence": [{
+                    "evidence_id": "E1",
+                    "filename": "approved.pdf",
+                    "location_type": "Page",
+                    "location_number": 1,
+                    "text": "S3 stores data as objects in buckets.",
+                }],
+            },
+            {
+                "claim_id": "claim-2",
+                "statement": "S3 is a relational database.",
+                "evidence": [{
+                    "evidence_id": "E1",
+                    "filename": "approved.pdf",
+                    "location_type": "Page",
+                    "location_number": 1,
+                    "text": "S3 stores data as objects in buckets.",
+                }],
+            },
+        ]
+        sdk_client = Mock()
+        sdk_client.models.generate_content.return_value = SimpleNamespace(
+            text=json.dumps([
+                {
+                    "claim_id": item["claim_id"],
+                    "classification": "Supported" if index == 0 else "Contradicted",
+                    "severity": "Low" if index == 0 else "High",
+                    "explanation": "Based on the supplied passage.",
+                    "suggested_correction": "",
+                    "evidence_ids": ["E1"],
+                }
+                for index, item in enumerate(entries)
+            ]),
+            candidates=[SimpleNamespace(finish_reason=types.FinishReason.STOP)],
+        )
+
+        with (
+            patch("ai_verifier.genai.Client", return_value=sdk_client),
+            patch("database.reserve_gemini_request", return_value=0),
+        ):
+            client = GeminiClient(api_key="test-key", model="test-model")
+            results = audit_engine.verify_claims_batch(client, entries)
+
+        self.assertEqual(set(results), {"claim-1", "claim-2"})
+        self.assertEqual(results["claim-2"]["classification"], "Contradicted")
+        self.assertEqual(results["claim-2"]["evidence_ids"], ["E1"])
+        sdk_client.models.generate_content.assert_called_once()
+
+    def test_batch_verification_downgrades_uncited_positive_claim(self):
+        sdk_client = Mock()
+        sdk_client.models.generate_content.return_value = SimpleNamespace(
+            text=json.dumps([{
+                "claim_id": "claim-1",
+                "classification": "Supported",
+                "severity": "Low",
+                "explanation": "Looks true.",
+                "suggested_correction": "An ungrounded correction.",
+                "evidence_ids": ["not-provided"],
+            }]),
+            candidates=[SimpleNamespace(finish_reason=types.FinishReason.STOP)],
+        )
+        entries = [{
+            "claim_id": "claim-1",
+            "statement": "S3 stores objects.",
+            "evidence": [{"evidence_id": "E1", "text": "S3 stores objects."}],
+        }]
+
+        with (
+            patch("ai_verifier.genai.Client", return_value=sdk_client),
+            patch("database.reserve_gemini_request", return_value=0),
+        ):
+            results = audit_engine.verify_claims_batch(
+                GeminiClient(api_key="test-key", model="test-model"),
+                entries,
+            )
+
+        self.assertEqual(results["claim-1"]["classification"], "Insufficient Evidence")
+        self.assertEqual(results["claim-1"]["evidence_ids"], [])
+        self.assertIsNone(results["claim-1"]["suggested_correction"])
 
     def test_tfidf_retrieval_and_metadata(self):
         chunks = [
@@ -266,9 +389,58 @@ class RetrievalAndClaimTests(unittest.TestCase):
             "equivalent": False,
             "explanation": "One says mutable and the other says immutable.",
         })
+        mock.payload = [{
+            "pair_id": "0",
+            **mock.payload,
+        }]
         result = classify_contradiction(mock, "Python lists are mutable.",
                                        "Python lists cannot be modified.")
         self.assertTrue(result["contradictory"])
+
+    def test_related_claim_pairs_are_compared_in_one_batch_request(self):
+        pairs = [
+            (
+                {"document_id": "doc-a", "original_statement": "S3 stores objects."},
+                {"document_id": "doc-b", "original_statement": "S3 stores records in tables."},
+                0.8,
+            ),
+            (
+                {"document_id": "doc-c", "original_statement": "S3 data is stored in buckets."},
+                {"document_id": "doc-d", "original_statement": "S3 data is stored in objects."},
+                0.5,
+            ),
+        ]
+        sdk_client = Mock()
+        sdk_client.models.generate_content.return_value = SimpleNamespace(
+            text=json.dumps([
+                {
+                    "pair_id": "0",
+                    "contradictory": True,
+                    "equivalent": False,
+                    "explanation": "The storage models conflict.",
+                },
+                {
+                    "pair_id": "1",
+                    "contradictory": False,
+                    "equivalent": True,
+                    "explanation": "The statements are compatible.",
+                },
+            ]),
+            candidates=[SimpleNamespace(finish_reason=types.FinishReason.STOP)],
+        )
+        with (
+            patch("ai_verifier.genai.Client", return_value=sdk_client),
+            patch("database.reserve_gemini_request", return_value=0),
+        ):
+            results = classify_contradictions_batch(
+                GeminiClient(api_key="test-key", model="test-model"),
+                pairs,
+            )
+
+        self.assertEqual(len(results), 2)
+        self.assertTrue(results[0]["contradictory"])
+        self.assertFalse(results[1]["contradictory"])
+        sdk_client.models.generate_content.assert_called_once()
 
     def test_insufficient_evidence_handling(self):
         result = verify_claim(MockGemini({}), "Unrelated claim", [])
@@ -327,6 +499,27 @@ class ReferenceAuditRegressionTests(unittest.TestCase):
             "section_heading,extracted_text) VALUES(?,?,?,?,?,?)",
             (content_id, document_id, "Page", 1, None, text),
         )
+
+    def test_request_guard_enforces_minute_and_daily_limits(self):
+        with self.isolated_database():
+            with (
+                patch.object(database, "GEMINI_RPM_LIMIT", 1),
+                patch.object(database, "GEMINI_RPD_LIMIT", 20),
+            ):
+                self.assertEqual(
+                    database.reserve_gemini_request("test-model", now=100000),
+                    0,
+                )
+                self.assertGreater(
+                    database.reserve_gemini_request("test-model", now=100000),
+                    0,
+                )
+
+            with patch.object(database, "GEMINI_RPD_LIMIT", 0):
+                with self.assertRaisesRegex(
+                    database.GeminiRateLimitError, "daily request limit reached"
+                ):
+                    database.reserve_gemini_request("test-model", now=100001)
 
     def test_reference_engine_uses_only_approved_extracted_content(self):
         with self.isolated_database():
@@ -391,25 +584,46 @@ class ReferenceAuditRegressionTests(unittest.TestCase):
     def test_mocked_audit_sends_retrieved_evidence_and_saves_result(self):
         class MockAuditGemini:
             client = object()
+            model = "test-model"
 
-            def __init__(self):
+            def __init__(self, audit_id):
+                self.audit_id = audit_id
                 self.prompts = []
 
             def generate_json(self, prompt, **kwargs):
+                database.reserve_gemini_request("test-model", self.audit_id)
                 self.prompts.append(prompt)
                 if "Extract claims from the text below." in prompt:
-                    return [{
-                        "claim_id": "generated-claim",
-                        "original_statement": "Amazon S3 is a relational database service.",
-                        "topic": "Amazon S3",
-                        "claim_type": "Definition",
-                    }]
-                return {
-                    "classification": "Contradicted",
-                    "severity": "High",
-                    "explanation": "The approved reference identifies S3 as object storage.",
-                    "suggested_correction": "Amazon S3 is an object storage service.",
-                }
+                    return [
+                        {
+                            "claim_id": "generated-claim-1",
+                            "original_statement": "Amazon S3 is a relational database service.",
+                            "topic": "Amazon S3",
+                            "claim_type": "Definition",
+                        },
+                        {
+                            "claim_id": "generated-claim-2",
+                            "original_statement": "Amazon S3 stores data as objects.",
+                            "topic": "Amazon S3",
+                            "claim_type": "Technical Claim",
+                        },
+                    ]
+                if "Verify each item independently." in prompt:
+                    entries = json.loads(prompt.split("INPUT:\n", 1)[1])
+                    return [
+                        {
+                            "claim_id": entry["claim_id"],
+                            "classification": "Contradicted" if index == 0 else "Supported",
+                            "severity": "High" if index == 0 else "Low",
+                            "explanation": "The approved reference identifies S3 as object storage.",
+                            "suggested_correction": "Amazon S3 is an object storage service.",
+                            "evidence_ids": [
+                                evidence["evidence_id"] for evidence in entry["evidence"]
+                            ],
+                        }
+                        for index, entry in enumerate(entries)
+                    ]
+                self.fail("Unexpected Gemini request in single-document audit.")
 
         with self.isolated_database():
             self.add_document("learning", "AWS_Learning_Material_TEST.pdf", False)
@@ -424,15 +638,21 @@ class ReferenceAuditRegressionTests(unittest.TestCase):
                 "Amazon S3 is an object storage service that stores data as objects within buckets.",
                 "reference-content",
             )
-            client = MockAuditGemini()
+            clients = []
 
-            with patch.object(audit_engine, "GeminiClient", return_value=client):
+            def create_client(audit_id):
+                client = MockAuditGemini(audit_id)
+                clients.append(client)
+                return client
+
+            with patch.object(audit_engine, "GeminiClient", side_effect=create_client):
                 audit_id = audit_engine.run_audit(["learning"])
+                cached_audit_id = audit_engine.run_audit(["learning"])
 
             self.assertTrue(any(
-                "APPROVED EVIDENCE:" in prompt
+                "Verify each item independently." in prompt
                 and "Amazon S3 is an object storage service" in prompt
-                for prompt in client.prompts
+                for prompt in clients[0].prompts
             ))
             audit = database.fetch_all(
                 "SELECT status,total_claims FROM audits WHERE audit_id=?",
@@ -443,9 +663,25 @@ class ReferenceAuditRegressionTests(unittest.TestCase):
                 (audit_id,),
             )
             self.assertEqual(audit["status"], "Completed")
-            self.assertEqual(audit["total_claims"], 1)
+            self.assertEqual(audit["total_claims"], 2)
             self.assertEqual(findings[0]["classification"], "Contradicted")
             self.assertIn("AWS_Approved_Reference_TEST.pdf", findings[0]["evidence_references"])
+            self.assertEqual(
+                database.fetch_all(
+                    "SELECT api_request_count FROM audits WHERE audit_id=?",
+                    (audit_id,),
+                )[0]["api_request_count"],
+                2,
+            )
+            self.assertEqual(
+                database.fetch_all(
+                    "SELECT api_request_count FROM audits WHERE audit_id=?",
+                    (cached_audit_id,),
+                )[0]["api_request_count"],
+                1,
+            )
+            self.assertEqual(len(clients[0].prompts), 2)
+            self.assertEqual(len(clients[1].prompts), 1)
 
     def test_empty_claim_response_completes_with_zero_claims(self):
         class EmptyClaimGemini:

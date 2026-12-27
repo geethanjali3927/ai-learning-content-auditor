@@ -1,8 +1,17 @@
 import logging
 import sqlite3
+import time
 from contextlib import contextmanager
+from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 
-from config import DATABASE_PATH, REFERENCE_DIR, UPLOAD_DIR
+from config import (
+    DATABASE_PATH,
+    GEMINI_RPD_LIMIT,
+    GEMINI_RPM_LIMIT,
+    REFERENCE_DIR,
+    UPLOAD_DIR,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -10,6 +19,12 @@ logger = logging.getLogger(__name__)
 
 class DatabaseInitializationError(RuntimeError):
     pass
+
+
+class GeminiRateLimitError(RuntimeError):
+    def __init__(self, message: str, retry_after: float = 0):
+        self.retry_after = retry_after
+        super().__init__(message)
 
 
 @contextmanager
@@ -65,7 +80,8 @@ CREATE TABLE IF NOT EXISTS audits (
     status TEXT NOT NULL,
     documents_analyzed TEXT NOT NULL,
     reference_snapshot TEXT NOT NULL,
-    total_claims INTEGER NOT NULL DEFAULT 0
+    total_claims INTEGER NOT NULL DEFAULT 0,
+    api_request_count INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS audit_findings (
     finding_id TEXT PRIMARY KEY,
@@ -84,6 +100,25 @@ CREATE TABLE IF NOT EXISTS audit_findings (
 CREATE INDEX IF NOT EXISTS idx_documents_type ON documents(reference_approved);
 CREATE INDEX IF NOT EXISTS idx_claims_document ON claims(document_id);
 CREATE INDEX IF NOT EXISTS idx_findings_audit ON audit_findings(audit_id);
+CREATE TABLE IF NOT EXISTS gemini_api_requests (
+    request_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    requested_at REAL NOT NULL,
+    audit_id TEXT,
+    model TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_gemini_requests_time ON gemini_api_requests(requested_at);
+CREATE INDEX IF NOT EXISTS idx_gemini_requests_audit ON gemini_api_requests(audit_id);
+CREATE TABLE IF NOT EXISTS gemini_daily_blocks (
+    pacific_date TEXT PRIMARY KEY,
+    model TEXT NOT NULL,
+    reason TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS verification_cache (
+    cache_key TEXT PRIMARY KEY,
+    model TEXT NOT NULL,
+    result_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
 """
 
 
@@ -93,6 +128,13 @@ def initialize_database():
         REFERENCE_DIR.mkdir(parents=True, exist_ok=True)
         with get_connection() as connection:
             connection.executescript(SCHEMA)
+            audit_columns = {
+                row["name"] for row in connection.execute("PRAGMA table_info(audits)")
+            }
+            if "api_request_count" not in audit_columns:
+                connection.execute(
+                    "ALTER TABLE audits ADD COLUMN api_request_count INTEGER NOT NULL DEFAULT 0"
+                )
             connection.commit()
     except (sqlite3.Error, OSError) as exc:
         raise DatabaseInitializationError(
@@ -110,3 +152,78 @@ def execute(query: str, parameters: tuple = ()) -> None:
     with get_connection() as connection:
         connection.execute(query, parameters)
         connection.commit()
+
+
+def reserve_gemini_request(
+    model: str,
+    audit_id: str | None = None,
+    now: float | None = None,
+) -> float:
+    """Reserve one GenerateContent request; return wait time when the RPM window is full."""
+    current_time = time.time() if now is None else now
+    pacific_now = datetime.fromtimestamp(current_time, timezone.utc).astimezone(
+        ZoneInfo("America/Los_Angeles")
+    )
+    pacific_midnight = pacific_now.replace(
+        hour=0, minute=0, second=0, microsecond=0
+    )
+    day_start = pacific_midnight.astimezone(timezone.utc).timestamp()
+
+    with get_connection() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        blocked = connection.execute(
+            "SELECT reason FROM gemini_daily_blocks WHERE pacific_date=?",
+            (pacific_midnight.date().isoformat(),),
+        ).fetchone()
+        if blocked:
+            raise GeminiRateLimitError(blocked["reason"])
+        daily_count = connection.execute(
+            "SELECT COUNT(*) FROM gemini_api_requests WHERE requested_at >= ?",
+            (day_start,),
+        ).fetchone()[0]
+        if daily_count >= GEMINI_RPD_LIMIT:
+            raise GeminiRateLimitError(
+                f"Gemini daily request limit reached ({GEMINI_RPD_LIMIT} requests). "
+                "Requests resume after midnight Pacific time."
+            )
+
+        recent_requests = connection.execute(
+            "SELECT requested_at FROM gemini_api_requests "
+            "WHERE requested_at > ? ORDER BY requested_at",
+            (current_time - 60,),
+        ).fetchall()
+        if len(recent_requests) >= GEMINI_RPM_LIMIT:
+            wait_seconds = max(
+                0.1,
+                recent_requests[0]["requested_at"] + 60 - current_time,
+            )
+            connection.rollback()
+            return wait_seconds
+
+        connection.execute(
+            "INSERT INTO gemini_api_requests(requested_at,audit_id,model) VALUES(?,?,?)",
+            (current_time, audit_id, model),
+        )
+        connection.commit()
+    return 0
+
+
+def mark_gemini_daily_quota_exhausted(model: str, reason: str) -> None:
+    pacific_date = datetime.now(timezone.utc).astimezone(
+        ZoneInfo("America/Los_Angeles")
+    ).date().isoformat()
+    with get_connection() as connection:
+        connection.execute(
+            "INSERT OR REPLACE INTO gemini_daily_blocks(pacific_date,model,reason) "
+            "VALUES(?,?,?)",
+            (pacific_date, model, reason[:500]),
+        )
+        connection.commit()
+
+
+def gemini_requests_for_audit(audit_id: str) -> int:
+    rows = fetch_all(
+        "SELECT COUNT(*) AS request_count FROM gemini_api_requests WHERE audit_id=?",
+        (audit_id,),
+    )
+    return int(rows[0]["request_count"])

@@ -19,6 +19,7 @@ audit_labels = {
 }
 audit_id = st.selectbox("Audit", options=list(audit_labels), format_func=lambda value: audit_labels[value])
 selected_audit = next(audit for audit in audits if audit["audit_id"] == audit_id)
+st.caption(f"Gemini API requests used for this audit: {selected_audit['api_request_count']}")
 
 rows = fetch_all(
     """

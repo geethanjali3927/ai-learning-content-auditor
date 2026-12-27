@@ -59,7 +59,15 @@ if st.button("Start evidence-grounded audit", type="primary", disabled=not GEMIN
         with st.spinner("Extracting claims, retrieving evidence, and checking consistency..."):
             try:
                 audit_id = run_audit(selected)
+                audit = fetch_all(
+                    "SELECT api_request_count FROM audits WHERE audit_id=?",
+                    (audit_id,),
+                )
                 st.success("Audit completed.")
+                st.caption(
+                    f"Gemini API requests used for this audit: "
+                    f"{audit[0]['api_request_count'] if audit else 0}"
+                )
                 st.session_state["last_audit_id"] = audit_id
                 st.code(audit_id)
             except Exception as exc:

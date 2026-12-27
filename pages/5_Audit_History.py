@@ -22,5 +22,6 @@ else:
             "Documents analyzed": audit["documents_analyzed"],
             "Claims checked": audit["total_claims"],
             "Findings": finding_count,
+            "Gemini API requests": audit["api_request_count"],
         })
     st.dataframe(history, use_container_width=True)
