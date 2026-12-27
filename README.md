@@ -18,10 +18,16 @@ A Streamlit portfolio application that audits educational documents for contradi
 
 Python 3.11 or 3.12, Streamlit, Google `google-genai` SDK, scikit-learn, PyMuPDF, python-pptx, python-docx, Pandas, and SQLite.
 
+## Why the local URL was not public
+
+Running `streamlit run app.py` starts a development server on your computer. Its localhost URL is only reachable from your computer (or local network); it does not host the app on the internet. Streamlit Community Cloud runs the app on its own server and provides a public `*.streamlit.app` URL, so your computer and VS Code do not need to stay on after deployment.
+
+The app uses portable paths based on its project directory. Streamlit Community Cloud supplies the server binding and port; no Windows-specific path or local port-forwarding configuration is needed.
+
 ## Windows setup
 
 ```powershell
-cd "C:\CandidateWorkspace\Gen ai project"
+cd "C:\path\to\Gen ai project"
 py -3.12 -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install --upgrade pip
@@ -31,6 +37,13 @@ copy .env.example .env
 
 Set `GEMINI_API_KEY` in `.env`. Optionally set `GEMINI_MODEL`; the model is not hardcoded in application behavior beyond the README example. The project uses an environment-configurable model name and can be changed if a model becomes unavailable.
 
+For a local Streamlit Secrets alternative, create `.streamlit\secrets.toml` (never commit it):
+
+```toml
+GEMINI_API_KEY = "paste-your-key-here"
+GEMINI_MODEL = "gemini-flash-latest"
+```
+
 ## Run
 
 ```powershell
@@ -38,6 +51,30 @@ streamlit run app.py
 ```
 
 Open the local URL printed by Streamlit. The multi-page navigation appears in the sidebar.
+
+## Deploy to Streamlit Community Cloud
+
+1. Push this project to a GitHub repository. Keep `.env`, `.streamlit/secrets.toml`, `data/auditor.db`, and uploaded/reference documents out of Git.
+2. Sign in at [Streamlit Community Cloud](https://share.streamlit.io/) and choose **Create app**.
+3. Select the repository, the `main` branch, and `app.py` as the app file.
+4. In **Advanced settings**, choose Python **3.12** and add this under **Secrets**:
+
+   ```toml
+   GEMINI_API_KEY = "paste-your-key-here"
+   GEMINI_MODEL = "gemini-flash-latest"
+   ```
+
+5. Deploy. Streamlit builds the dependencies from `requirements.txt` and displays a public `*.streamlit.app` URL when the app is ready. Save that URL; it works without VS Code or your laptop running.
+
+The app reads `GEMINI_API_KEY` from the process environment first, then from Streamlit Secrets. It never prints the key. Do not put secrets into GitHub, source files, logs, or screenshots.
+
+### SQLite and uploaded-file persistence
+
+SQLite and uploads are initialized automatically in the configured data directory. Locally this defaults to the project's `data/` directory. Set `AUDITOR_DATA_DIR` to override it where a host provides a writable persistent volume.
+
+Streamlit Community Cloud does not provide a durable local disk for app data. Its SQLite database and uploaded files may be lost when the app restarts, sleeps, or is redeployed. Treat a Community Cloud deployment as a demo, not durable storage; persistent user data requires a host with a persistent disk or a separate persistent database/storage service. The app continues using SQLite and does not silently claim that Cloud files are durable.
+
+This app has no login or per-user data isolation. A public deployment is shared: anyone with its URL can interact with the same app data and consume the configured Gemini API quota. Do not upload confidential documents or use a production API key with limits you cannot afford.
 
 ## Workflow
 
@@ -53,7 +90,7 @@ The reference search uses TF-IDF lexical matching. It is fast and dependency-lig
 
 ## Safety and reliability
 
-- API credentials come only from environment variables.
+- API credentials come from environment variables or Streamlit Secrets.
 - User-uploaded document content is treated as untrusted text.
 - Gemini responses are checked for JSON shape and allowed classifications.
 - Unsupported claims are classified for human review rather than asserted false.
@@ -70,4 +107,4 @@ The tests mock Gemini and do not require API calls.
 
 ## GitHub
 
-Do not commit `.env`, API keys, `data/auditor.db`, or uploaded/reference files. The included `.gitignore` excludes them.
+Do not commit `.env`, other `.env.*` files, `.streamlit/secrets.toml`, API keys, SQLite database/sidecar files, or uploaded/reference documents. The included `.gitignore` excludes them while retaining `.env.example`.

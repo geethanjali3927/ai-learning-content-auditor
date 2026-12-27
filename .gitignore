@@ -1,8 +1,11 @@
 .env
+.env.*
+!.env.example
 __pycache__/
 *.py[cod]
 .venv/
-data/auditor.db
+data/*.db
+data/*.db-*
 data/uploads/*
 !data/uploads/.gitkeep
 data/references/*

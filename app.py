@@ -4,13 +4,14 @@ import logging
 
 import streamlit as st
 
-from database import initialize_database
 from config import BASE_DIR
+from database import DatabaseInitializationError, fetch_all, initialize_database
 
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s %(levelname)s %(name)s %(message)s",
 )
+logger = logging.getLogger(__name__)
 
 
 st.set_page_config(
@@ -19,13 +20,16 @@ st.set_page_config(
     layout="wide",
 )
 
-initialize_database()
+try:
+    initialize_database()
+except DatabaseInitializationError as exc:
+    logger.exception("Application database startup failed")
+    st.error(str(exc))
+    st.stop()
 
 css_path = BASE_DIR / "assets" / "style.css"
-if css_path.exists():
+if css_path.is_file():
     st.markdown(f"<style>{css_path.read_text(encoding='utf-8')}</style>", unsafe_allow_html=True)
-
-from database import fetch_all
 
 st.markdown('<div class="app-header"><div><h1>AI Learning Content Consistency & Hallucination Auditor</h1><p>Evidence-grounded review for educational content</p></div></div>', unsafe_allow_html=True)
 

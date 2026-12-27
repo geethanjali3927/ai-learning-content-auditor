@@ -211,8 +211,7 @@ def delete_document(document_id: str) -> None:
         connection.execute("DELETE FROM extracted_content WHERE document_id=?", (document_id,))
         connection.execute("DELETE FROM documents WHERE document_id=?", (document_id,))
         connection.commit()
-    for base in (Path(__file__).resolve().parent / "data" / "uploads",
-                 Path(__file__).resolve().parent / "data" / "references"):
+    for base in (UPLOAD_DIR, REFERENCE_DIR):
         candidate = base / stored
         if candidate.exists():
             candidate.unlink()

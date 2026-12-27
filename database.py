@@ -1,21 +1,32 @@
+import logging
 import sqlite3
 from contextlib import contextmanager
-from pathlib import Path
-from typing import Iterable, Optional
 
-from config import DATABASE_PATH
+from config import DATABASE_PATH, REFERENCE_DIR, UPLOAD_DIR
+
+
+logger = logging.getLogger(__name__)
+
+
+class DatabaseInitializationError(RuntimeError):
+    pass
 
 
 @contextmanager
 def get_connection():
-    DATABASE_PATH.parent.mkdir(parents=True, exist_ok=True)
-    connection = sqlite3.connect(DATABASE_PATH)
-    connection.row_factory = sqlite3.Row
-    connection.execute("PRAGMA foreign_keys = ON")
+    connection = None
     try:
+        DATABASE_PATH.parent.mkdir(parents=True, exist_ok=True)
+        connection = sqlite3.connect(DATABASE_PATH, timeout=30)
+        connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA foreign_keys = ON")
         yield connection
+    except (sqlite3.Error, OSError):
+        logger.exception("SQLite operation failed (database=%s)", DATABASE_PATH)
+        raise
     finally:
-        connection.close()
+        if connection is not None:
+            connection.close()
 
 
 SCHEMA = """
@@ -77,9 +88,17 @@ CREATE INDEX IF NOT EXISTS idx_findings_audit ON audit_findings(audit_id);
 
 
 def initialize_database():
-    with get_connection() as connection:
-        connection.executescript(SCHEMA)
-        connection.commit()
+    try:
+        UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+        REFERENCE_DIR.mkdir(parents=True, exist_ok=True)
+        with get_connection() as connection:
+            connection.executescript(SCHEMA)
+            connection.commit()
+    except (sqlite3.Error, OSError) as exc:
+        raise DatabaseInitializationError(
+            "Could not initialize SQLite storage. Check the configured data directory "
+            "and its write permissions."
+        ) from exc
 
 
 def fetch_all(query: str, parameters: tuple = ()) -> list[sqlite3.Row]:

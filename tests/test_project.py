@@ -1,5 +1,6 @@
 import hashlib
 import json
+import os
 import tempfile
 import unittest
 from contextlib import contextmanager
@@ -13,6 +14,7 @@ from pptx import Presentation
 
 import audit_engine
 import claim_extractor
+import config
 import database
 import document_processor
 import report_generator
@@ -81,6 +83,21 @@ class DocumentAndValidationTests(unittest.TestCase):
             first = document_processor.file_hash(path)
             second = hashlib.sha256(b"same content").hexdigest()
             self.assertEqual(first, second)
+
+
+class DeploymentConfigurationTests(unittest.TestCase):
+    def test_environment_setting_takes_precedence_over_streamlit_secret(self):
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "environment-value"}):
+            with patch("config._streamlit_secret", return_value="cloud-secret-value") as secret:
+                value = config._setting("GEMINI_API_KEY", "")
+        self.assertEqual(value, "environment-value")
+        secret.assert_not_called()
+
+    def test_streamlit_secret_is_used_when_environment_setting_is_missing(self):
+        with patch.dict(os.environ, {}, clear=True):
+            with patch("config._streamlit_secret", return_value="cloud-secret-value"):
+                value = config._setting("GEMINI_API_KEY", "")
+        self.assertEqual(value, "cloud-secret-value")
 
 
 class RetrievalAndClaimTests(unittest.TestCase):
