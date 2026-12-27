@@ -66,7 +66,9 @@ Open the local URL printed by Streamlit. The multi-page navigation appears in th
 
 5. Deploy. Streamlit builds the dependencies from `requirements.txt` and displays a public `*.streamlit.app` URL when the app is ready. Save that URL; it works without VS Code or your laptop running.
 
-The app reads `GEMINI_API_KEY` from the process environment first, then from Streamlit Secrets. It never prints the key. Do not put secrets into GitHub, source files, logs, or screenshots.
+Streamlit Secrets take precedence over environment variables, so a stale environment value cannot override the Cloud secret. Locally, `.env` is used when no Streamlit Secret is set. The Run Audit page includes **Test Gemini Connection**, which checks model availability for the configured API key and sends a minimal JSON request. Errors show a sanitized HTTP status and provider message; API keys and document text are not logged.
+
+Do not put secrets into GitHub, source files, logs, or screenshots.
 
 ### SQLite and uploaded-file persistence
 

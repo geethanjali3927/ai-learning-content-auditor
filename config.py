@@ -9,20 +9,33 @@ from streamlit.errors import StreamlitSecretNotFoundError
 BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / ".env")
 
+SETTING_SOURCES: dict[str, str] = {}
 
-def _streamlit_secret(name: str, default: str) -> str:
+
+def _streamlit_secret(name: str) -> str | None:
     try:
-        value = st.secrets.get(name, default)
+        value = st.secrets.get(name)
     except StreamlitSecretNotFoundError:
-        return default
-    return str(value) if value is not None else default
+        return None
+    if value is None:
+        return None
+    normalized = str(value).strip()
+    return normalized or None
 
 
 def _setting(name: str, default: str) -> str:
-    value = os.getenv(name)
-    if value:
-        return value
-    return _streamlit_secret(name, default)
+    secret_value = _streamlit_secret(name)
+    if secret_value is not None:
+        SETTING_SOURCES[name] = "Streamlit Secrets"
+        return secret_value
+
+    environment_value = os.getenv(name)
+    if environment_value and environment_value.strip():
+        SETTING_SOURCES[name] = "environment"
+        return environment_value.strip()
+
+    SETTING_SOURCES[name] = "default"
+    return default
 
 
 DATA_DIR = Path(_setting("AUDITOR_DATA_DIR", str(BASE_DIR / "data"))).expanduser().resolve()
@@ -32,6 +45,8 @@ DATABASE_PATH = DATA_DIR / "auditor.db"
 
 GEMINI_API_KEY = _setting("GEMINI_API_KEY", "")
 GEMINI_MODEL = _setting("GEMINI_MODEL", "gemini-flash-latest")
+GEMINI_API_KEY_SOURCE = SETTING_SOURCES["GEMINI_API_KEY"]
+GEMINI_MODEL_SOURCE = SETTING_SOURCES["GEMINI_MODEL"]
 GEMINI_TIMEOUT_SECONDS = int(_setting("GEMINI_TIMEOUT_SECONDS", "60"))
 GEMINI_MAX_RETRIES = int(_setting("GEMINI_MAX_RETRIES", "2"))
 RETRIEVAL_THRESHOLD = float(_setting("RETRIEVAL_THRESHOLD", "0.15"))

@@ -13,6 +13,39 @@ claim_type must be Definition, Numerical Fact, Instruction, Technical Claim, Exa
 Do not add external knowledge or citations.
 """
 
+CLAIM_RESPONSE_JSON_SCHEMA = {
+    "type": "array",
+    "items": {
+        "type": "object",
+        "properties": {
+            "claim_id": {"type": "string"},
+            "original_statement": {"type": "string"},
+            "topic": {"type": "string"},
+            "claim_type": {
+                "type": "string",
+                "enum": [
+                    "Definition",
+                    "Numerical Fact",
+                    "Instruction",
+                    "Technical Claim",
+                    "Example",
+                    "Unsupported Claim",
+                ],
+            },
+        },
+        "required": ["claim_id", "original_statement", "topic", "claim_type"],
+    },
+}
+
+ALLOWED_CLAIM_TYPES = {
+    "Definition",
+    "Numerical Fact",
+    "Instruction",
+    "Technical Claim",
+    "Example",
+    "Unsupported Claim",
+}
+
 
 def parse_claim_response(raw_text: str) -> list[dict]:
     if not raw_text:
@@ -36,10 +69,13 @@ def parse_claim_response(raw_text: str) -> list[dict]:
         statement = str(item.get("original_statement", "")).strip()
         if len(statement) < 8:
             continue
+        claim_type = str(item.get("claim_type", "Technical Claim")).strip()
+        if claim_type not in ALLOWED_CLAIM_TYPES:
+            claim_type = "Technical Claim"
         claims.append({
             "claim_id": str(item.get("claim_id", f"claim-{index + 1}")).strip(),
             "original_statement": statement,
             "topic": str(item.get("topic", "General")).strip() or "General",
-            "claim_type": str(item.get("claim_type", "Technical Claim")).strip() or "Technical Claim",
+            "claim_type": claim_type or "Technical Claim",
         })
     return claims

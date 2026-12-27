@@ -1,6 +1,7 @@
 import streamlit as st
 
 from audit_engine import run_audit
+from ai_verifier import GeminiClient, GeminiRequestError, format_gemini_error
 from config import GEMINI_API_KEY, RETRIEVAL_THRESHOLD
 from database import fetch_all, initialize_database
 
@@ -23,7 +24,26 @@ st.metric("Learning documents ready", len(learning_documents))
 st.caption(f"Retrieval similarity threshold: {RETRIEVAL_THRESHOLD}")
 
 if not GEMINI_API_KEY:
-    st.error("GEMINI_API_KEY is not configured. Copy .env.example to .env and add your key.")
+    st.error(
+        "GEMINI_API_KEY is not configured. Add it to Streamlit Cloud Settings > Secrets "
+        "or to your local .env file."
+    )
+
+if st.button("Test Gemini Connection", disabled=not GEMINI_API_KEY):
+    gemini_client = GeminiClient()
+    with st.spinner("Checking model access and sending a minimal Gemini request..."):
+        try:
+            available_model = gemini_client.test_connection()
+        except GeminiRequestError as exc:
+            st.error(
+                f"Gemini connection failed using {gemini_client.credential_source}: "
+                f"{format_gemini_error(exc)}"
+            )
+        else:
+            st.success(
+                f"Gemini connection succeeded using {gemini_client.credential_source}. "
+                f"Model '{available_model}' is available and returned valid JSON."
+            )
 
 selected = []
 for document in learning_documents:

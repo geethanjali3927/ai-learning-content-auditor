@@ -4,8 +4,8 @@ import uuid
 from datetime import datetime, timezone
 
 import database
-from ai_verifier import GeminiClient, verify_claim
-from claim_extractor import SYSTEM_PROMPT, parse_claim_response
+from ai_verifier import GeminiClient, format_gemini_error, gemini_error_details, verify_claim
+from claim_extractor import CLAIM_RESPONSE_JSON_SCHEMA, SYSTEM_PROMPT, parse_claim_response
 from consistency_checker import classify_contradiction, find_related_claim_pairs
 from database import fetch_all, get_connection
 from retrieval_engine import ReferenceChunk, RetrievalEngine
@@ -14,9 +14,52 @@ from config import RETRIEVAL_THRESHOLD
 
 logger = logging.getLogger(__name__)
 
+MAX_CLAIM_BATCH_SEGMENTS = 8
+MAX_CLAIM_BATCH_CHARS = 6000
+
 
 class ClaimExtractionError(RuntimeError):
     """Raised when every claim-extraction batch fails."""
+
+
+def _split_source_text(text: str, max_chars: int) -> list[str]:
+    remaining = text.strip()
+    parts = []
+    while remaining:
+        if len(remaining) <= max_chars:
+            parts.append(remaining)
+            break
+        split_at = remaining.rfind(" ", 0, max_chars)
+        if split_at < max_chars // 2:
+            split_at = max_chars
+        parts.append(remaining[:split_at].strip())
+        remaining = remaining[split_at:].strip()
+    return [part for part in parts if part]
+
+
+def _build_claim_batches(
+    rows: list,
+    max_segments: int = MAX_CLAIM_BATCH_SEGMENTS,
+    max_chars: int = MAX_CLAIM_BATCH_CHARS,
+) -> list[list[dict]]:
+    batches = []
+    current_batch = []
+    current_chars = 0
+    for row in rows:
+        row_data = dict(row)
+        for part in _split_source_text(row_data.get("extracted_text") or "", max_chars):
+            if current_batch and (
+                len(current_batch) >= max_segments
+                or current_chars + len(part) > max_chars
+            ):
+                batches.append(current_batch)
+                current_batch = []
+                current_chars = 0
+            current_batch.append({**row_data, "extracted_text": part})
+            current_chars += len(part)
+    if current_batch:
+        batches.append(current_batch)
+    return batches
 
 
 def extract_claims_for_audit(client: GeminiClient, document_id: str) -> list[dict]:
@@ -30,10 +73,18 @@ def extract_claims_for_audit(client: GeminiClient, document_id: str) -> list[dic
             document_id,
         )
         return []
-    batches = [rows[index:index + 8] for index in range(0, len(rows), 8)]
+    batches = _build_claim_batches(rows)
+    if not batches:
+        logger.warning(
+            "Claim extraction found no usable source text document_id=%s source_segments=%d",
+            document_id,
+            len(rows),
+        )
+        return []
     output = []
     successful_batches = 0
     failed_batches = 0
+    last_error_detail = None
     for batch_number, batch in enumerate(batches, start=1):
         text = "\n\n".join(
             f"[Source: {row['location_type']} {row['location_number']}]\n{row['extracted_text']}"
@@ -44,20 +95,27 @@ def extract_claims_for_audit(client: GeminiClient, document_id: str) -> list[dic
             "Return a JSON array only.\n\n" + text
         )
         try:
-            payload = client.generate_json(prompt)
+            payload = client.generate_json(
+                prompt,
+                max_output_tokens=4096,
+                response_json_schema=CLAIM_RESPONSE_JSON_SCHEMA,
+            )
             raw = json.dumps(payload, ensure_ascii=False)
             parsed = parse_claim_response(raw)
             successful_batches += 1
         except Exception as exc:
             failed_batches += 1
-            root_cause = exc.__cause__ or exc
+            error_code, error_message = gemini_error_details(exc)
+            last_error_detail = format_gemini_error(exc)
             logger.error(
-                "Claim extraction batch failed document_id=%s batch=%d/%d error_type=%s error_code=%s",
+                "Claim extraction batch failed document_id=%s batch=%d/%d "
+                "error_type=%s error_code=%s error_message=%s",
                 document_id,
                 batch_number,
                 len(batches),
-                type(root_cause).__name__,
-                getattr(root_cause, "code", None),
+                type(exc).__name__,
+                error_code,
+                error_message,
             )
             continue
         for claim in parsed:
@@ -83,9 +141,10 @@ def extract_claims_for_audit(client: GeminiClient, document_id: str) -> list[dic
         len(output),
     )
     if successful_batches == 0 and failed_batches:
+        detail = f" Last Gemini error: {last_error_detail}" if last_error_detail else ""
         raise ClaimExtractionError(
             f"Claim extraction failed for all {failed_batches} batch(es). "
-            "Check Gemini connectivity, quota, and response format, then retry."
+            f"Check Gemini connectivity, quota, model access, and response format, then retry.{detail}"
         )
     return output
 

@@ -1,6 +1,7 @@
 import json
 import re
 
+from ai_verifier import format_gemini_error
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
 
@@ -25,7 +26,7 @@ def classify_contradiction(client, claim_a: str, claim_b: str) -> dict:
         return {
             "contradictory": False,
             "equivalent": False,
-            "explanation": f"Comparison could not be completed: {exc}",
+            "explanation": f"Comparison could not be completed: {format_gemini_error(exc)}",
         }
 
 

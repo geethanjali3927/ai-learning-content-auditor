@@ -11,6 +11,7 @@ from unittest.mock import Mock, patch
 from docx import Document
 import fitz
 from pptx import Presentation
+from google.genai import errors, types
 
 import audit_engine
 import claim_extractor
@@ -18,7 +19,7 @@ import config
 import database
 import document_processor
 import report_generator
-from ai_verifier import GeminiClient, verify_claim
+from ai_verifier import GeminiClient, GeminiRequestError, verify_claim
 from consistency_checker import classify_contradiction
 from retrieval_engine import ReferenceChunk, RetrievalEngine
 
@@ -27,7 +28,7 @@ class MockGemini:
     def __init__(self, payload):
         self.payload = payload
 
-    def generate_json(self, prompt):
+    def generate_json(self, prompt, **kwargs):
         return self.payload
 
 
@@ -86,18 +87,19 @@ class DocumentAndValidationTests(unittest.TestCase):
 
 
 class DeploymentConfigurationTests(unittest.TestCase):
-    def test_environment_setting_takes_precedence_over_streamlit_secret(self):
-        with patch.dict(os.environ, {"GEMINI_API_KEY": "environment-value"}):
-            with patch("config._streamlit_secret", return_value="cloud-secret-value") as secret:
+    def test_streamlit_secret_takes_precedence_over_environment_setting(self):
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "old-environment-value"}):
+            with patch("config._streamlit_secret", return_value="new-cloud-secret"):
+                value = config._setting("GEMINI_API_KEY", "")
+        self.assertEqual(value, "new-cloud-secret")
+        self.assertEqual(config.SETTING_SOURCES["GEMINI_API_KEY"], "Streamlit Secrets")
+
+    def test_environment_is_fallback_when_streamlit_secret_is_missing(self):
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "environment-value"}, clear=True):
+            with patch("config._streamlit_secret", return_value=None):
                 value = config._setting("GEMINI_API_KEY", "")
         self.assertEqual(value, "environment-value")
-        secret.assert_not_called()
-
-    def test_streamlit_secret_is_used_when_environment_setting_is_missing(self):
-        with patch.dict(os.environ, {}, clear=True):
-            with patch("config._streamlit_secret", return_value="cloud-secret-value"):
-                value = config._setting("GEMINI_API_KEY", "")
-        self.assertEqual(value, "cloud-secret-value")
+        self.assertEqual(config.SETTING_SOURCES["GEMINI_API_KEY"], "environment")
 
 
 class RetrievalAndClaimTests(unittest.TestCase):
@@ -115,6 +117,87 @@ class RetrievalAndClaimTests(unittest.TestCase):
             "http_options",
             sdk_client.models.generate_content.call_args.kwargs,
         )
+
+    def test_gemini_connection_checks_model_and_parses_minimal_json(self):
+        model = types.Model(
+            name="models/gemini-flash-latest",
+            display_name="Gemini Flash",
+            supported_actions=["generateContent"],
+        )
+        models_api = Mock()
+        models_api.list.return_value = [model]
+        models_api.generate_content.return_value = SimpleNamespace(
+            text='{"status":"ok"}',
+            candidates=[SimpleNamespace(finish_reason=types.FinishReason.STOP)],
+        )
+        sdk_client = SimpleNamespace(models=models_api)
+
+        with patch("ai_verifier.genai.Client", return_value=sdk_client):
+            client = GeminiClient(api_key="test-key", model="gemini-flash-latest")
+            available_model = client.test_connection()
+
+        self.assertEqual(available_model, "models/gemini-flash-latest")
+        models_api.list.assert_called_once()
+        models_api.generate_content.assert_called_once()
+        request_config = models_api.generate_content.call_args.kwargs["config"]
+        self.assertEqual(request_config.max_output_tokens, 64)
+        self.assertEqual(request_config.response_mime_type, "application/json")
+        self.assertEqual(request_config.response_json_schema, {
+            "type": "object",
+            "properties": {"status": {"type": "string", "enum": ["ok"]}},
+            "required": ["status"],
+        })
+
+    def test_gemini_connection_reports_unavailable_model(self):
+        models_api = Mock()
+        models_api.list.return_value = [
+            types.Model(name="models/gemini-2.5-flash", supported_actions=["generateContent"])
+        ]
+        sdk_client = SimpleNamespace(models=models_api)
+
+        with patch("ai_verifier.genai.Client", return_value=sdk_client):
+            client = GeminiClient(api_key="test-key", model="gemini-flash-latest")
+            with self.assertRaisesRegex(GeminiRequestError, "not available") as raised:
+                client.test_connection()
+
+        self.assertIn("gemini-2.5-flash", raised.exception.safe_message)
+        models_api.generate_content.assert_not_called()
+
+    def test_gemini_401_is_sanitized_and_not_retried(self):
+        fake_key = "AIzaSyThisIsOnlyATestCredentialValue000"
+        api_error = errors.APIError(
+            401,
+            {"error": {"message": f"API key not valid: {fake_key}"}},
+        )
+        models_api = Mock()
+        models_api.list.return_value = [
+            types.Model(name="models/gemini-flash-latest", supported_actions=["generateContent"])
+        ]
+        models_api.generate_content.side_effect = api_error
+        sdk_client = SimpleNamespace(models=models_api)
+
+        with patch("ai_verifier.genai.Client", return_value=sdk_client):
+            client = GeminiClient(api_key=fake_key, model="gemini-flash-latest")
+            with self.assertRaises(GeminiRequestError) as raised:
+                client.test_connection()
+
+        self.assertEqual(raised.exception.status_code, 401)
+        self.assertNotIn(fake_key, str(raised.exception))
+        self.assertIn("[REDACTED]", str(raised.exception))
+        models_api.generate_content.assert_called_once()
+
+    def test_truncated_gemini_response_is_reported_without_parsing_partial_json(self):
+        sdk_client = Mock()
+        sdk_client.models.generate_content.return_value = SimpleNamespace(
+            text='[{"original_statement":',
+            candidates=[SimpleNamespace(finish_reason=types.FinishReason.MAX_TOKENS)],
+        )
+        with patch("ai_verifier.genai.Client", return_value=sdk_client):
+            client = GeminiClient(api_key="test-key", model="test-model")
+            with self.assertRaisesRegex(GeminiRequestError, "truncated"):
+                client.generate_json("return json", max_output_tokens=16)
+
+        sdk_client.models.generate_content.assert_called_once()
 
     def test_tfidf_retrieval_and_metadata(self):
         chunks = [
@@ -142,6 +225,23 @@ class RetrievalAndClaimTests(unittest.TestCase):
         self.assertTrue(matches)
         self.assertEqual(matches[0][0].filename, "approved.pdf")
 
+    def test_claim_batching_splits_large_source_segments_within_character_limit(self):
+        source_text = "Claim sentence. " * 1000
+        batches = audit_engine._build_claim_batches(
+            [{
+                "location_type": "Page",
+                "location_number": 1,
+                "extracted_text": source_text,
+            }],
+            max_chars=2000,
+        )
+
+        self.assertGreater(len(batches), 1)
+        self.assertTrue(all(
+            sum(len(row["extracted_text"]) for row in batch) <= 2000
+            for batch in batches
+        ))
+
     def test_claim_response_parsing(self):
         raw = json.dumps([
             {"claim_id": "1", "original_statement": "Python lists are mutable.",
@@ -151,6 +251,14 @@ class RetrievalAndClaimTests(unittest.TestCase):
         claims = claim_extractor.parse_claim_response(raw)
         self.assertEqual(len(claims), 1)
         self.assertEqual(claims[0]["topic"], "Python")
+
+    def test_claim_parser_normalizes_unknown_claim_type(self):
+        claims = claim_extractor.parse_claim_response(json.dumps([{
+            "original_statement": "Amazon S3 stores objects in buckets.",
+            "claim_type": "Unexpected Type",
+        }]))
+        self.assertEqual(len(claims), 1)
+        self.assertEqual(claims[0]["claim_type"], "Technical Claim")
 
     def test_contradiction_classification(self):
         mock = MockGemini({
@@ -287,7 +395,7 @@ class ReferenceAuditRegressionTests(unittest.TestCase):
             def __init__(self):
                 self.prompts = []
 
-            def generate_json(self, prompt):
+            def generate_json(self, prompt, **kwargs):
                 self.prompts.append(prompt)
                 if "Extract claims from the text below." in prompt:
                     return [{
@@ -343,7 +451,7 @@ class ReferenceAuditRegressionTests(unittest.TestCase):
         class EmptyClaimGemini:
             client = object()
 
-            def generate_json(self, prompt):
+            def generate_json(self, prompt, **kwargs):
                 if "Extract claims from the text below." in prompt:
                     return []
                 self.fail("No claim verification should run for an empty claim response.")
@@ -382,7 +490,7 @@ class ReferenceAuditRegressionTests(unittest.TestCase):
         class FailingGemini:
             client = object()
 
-            def generate_json(self, prompt):
+            def generate_json(self, prompt, **kwargs):
                 raise RuntimeError("mock Gemini API failure")
 
         with self.isolated_database():
