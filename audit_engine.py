@@ -179,10 +179,10 @@ def extract_claims_for_audit(client: GeminiClient, document_id: str) -> list[dic
         len(output),
     )
     if successful_batches == 0 and failed_batches:
-        detail = f" Last Gemini error: {last_error_detail}" if last_error_detail else ""
+        detail = f" Last AI provider error: {last_error_detail}" if last_error_detail else ""
         raise ClaimExtractionError(
             f"Claim extraction failed for all {failed_batches} batch(es). "
-            f"Check Gemini connectivity, quota, model access, and response format, then retry.{detail}"
+            f"Check provider connectivity, quota, model access, and response format, then retry.{detail}"
         )
     return output
 
@@ -417,11 +417,13 @@ def run_audit(document_ids: list[str]) -> str:
         request_count = database.gemini_requests_for_audit(audit_id)
         with get_connection() as connection:
             connection.execute(
-                "UPDATE audits SET status='Completed', total_claims=?, api_request_count=? "
+                "UPDATE audits SET status='Completed', total_claims=?, api_request_count=?, "
+                "provider_used=? "
                 "WHERE audit_id=?",
                 (
                     len(all_claims),
                     request_count,
+                    getattr(client, "provider_used", "Gemini"),
                     audit_id,
                 ),
             )
@@ -439,10 +441,12 @@ def run_audit(document_ids: list[str]) -> str:
         request_count = database.gemini_requests_for_audit(audit_id)
         with get_connection() as connection:
             connection.execute(
-                "UPDATE audits SET status=?, api_request_count=? WHERE audit_id=?",
+                "UPDATE audits SET status=?, api_request_count=?, provider_used=? "
+                "WHERE audit_id=?",
                 (
                     f"Failed: {exc}",
                     request_count,
+                    getattr(client, "provider_used", "Gemini"),
                     audit_id,
                 ),
             )

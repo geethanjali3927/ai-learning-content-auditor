@@ -2,7 +2,13 @@ import streamlit as st
 
 from audit_engine import run_audit
 from ai_verifier import GeminiClient, GeminiRequestError, format_gemini_error
-from config import GEMINI_API_KEY, RETRIEVAL_THRESHOLD
+from config import (
+    GEMINI_API_KEY,
+    GROQ_API_KEY,
+    GROQ_MODEL,
+    GROQ_MODEL_SOURCE,
+    RETRIEVAL_THRESHOLD,
+)
 from database import fetch_all, initialize_database
 
 initialize_database()
@@ -22,6 +28,13 @@ st.metric(
 )
 st.metric("Learning documents ready", len(learning_documents))
 st.caption(f"Retrieval similarity threshold: {RETRIEVAL_THRESHOLD}")
+groq_model_display = GROQ_MODEL or "Not configured"
+if GROQ_API_KEY:
+    groq_model_display = groq_model_display.replace(GROQ_API_KEY, "[REDACTED]")
+st.caption(
+    f"Groq fallback model: {groq_model_display} "
+    f"(configuration source: {GROQ_MODEL_SOURCE})"
+)
 
 if not GEMINI_API_KEY:
     st.error(
@@ -45,6 +58,22 @@ if st.button("Test Gemini Connection", disabled=not GEMINI_API_KEY):
                 f"Model '{available_model}' is available and returned valid JSON."
             )
 
+if st.button("Test Groq Connection", disabled=not GROQ_API_KEY):
+    groq_client = GeminiClient()
+    with st.spinner("Sending a minimal JSON request to Groq..."):
+        try:
+            available_model = groq_client.test_groq_connection()
+        except GeminiRequestError as exc:
+            st.error(
+                f"Groq connection failed using {groq_client.groq_credential_source}: "
+                f"{format_gemini_error(exc)}"
+            )
+        else:
+            st.success(
+                f"Groq connection succeeded using {groq_client.groq_credential_source}. "
+                f"Model '{available_model}' returned valid JSON."
+            )
+
 selected = []
 for document in learning_documents:
     if st.checkbox(document["filename"], key=f"select-{document['document_id']}"):
@@ -60,10 +89,14 @@ if st.button("Start evidence-grounded audit", type="primary", disabled=not GEMIN
             try:
                 audit_id = run_audit(selected)
                 audit = fetch_all(
-                    "SELECT api_request_count FROM audits WHERE audit_id=?",
+                    "SELECT api_request_count,provider_used FROM audits WHERE audit_id=?",
                     (audit_id,),
                 )
                 st.success("Audit completed.")
+                st.caption(
+                    f"Provider used for this audit: "
+                    f"{audit[0]['provider_used'] if audit else 'Gemini'}"
+                )
                 st.caption(
                     f"Gemini API requests used for this audit: "
                     f"{audit[0]['api_request_count'] if audit else 0}"

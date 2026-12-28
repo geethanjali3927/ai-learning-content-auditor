@@ -27,6 +27,7 @@ def findings_for_audit(audit_id: str) -> tuple[pd.DataFrame, dict]:
         rows.append({
             "Audit ID": audit_id,
             "Audit date": audit["created_date"],
+            "Provider used": audit["provider_used"],
             "Document": finding.get("filename") or "Deleted document",
             "Source location": finding.get("source_location") or "",
             "Issue category": finding["issue_category"] or finding["classification"],
@@ -42,6 +43,7 @@ def findings_for_audit(audit_id: str) -> tuple[pd.DataFrame, dict]:
     payload = {
         "audit_id": audit_id,
         "audit_date": audit["created_date"],
+        "provider_used": audit["provider_used"],
         "documents_analyzed": audit["documents_analyzed"],
         "reference_snapshot": audit["reference_snapshot"],
         "total_claims": audit["total_claims"],

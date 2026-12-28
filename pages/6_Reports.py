@@ -12,7 +12,10 @@ if not audits:
     st.stop()
 
 audit_labels = {
-    audit["audit_id"]: f"{audit['created_date']} — {audit['status']} — {audit['audit_id'][:8]}"
+    audit["audit_id"]: (
+        f"{audit['created_date']} — {audit['status']} — "
+        f"{audit['provider_used']} — {audit['audit_id'][:8]}"
+    )
     for audit in audits
 }
 audit_id = st.selectbox("Audit", options=list(audit_labels), format_func=lambda value: audit_labels[value])

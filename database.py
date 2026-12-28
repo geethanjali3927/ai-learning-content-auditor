@@ -81,7 +81,8 @@ CREATE TABLE IF NOT EXISTS audits (
     documents_analyzed TEXT NOT NULL,
     reference_snapshot TEXT NOT NULL,
     total_claims INTEGER NOT NULL DEFAULT 0,
-    api_request_count INTEGER NOT NULL DEFAULT 0
+    api_request_count INTEGER NOT NULL DEFAULT 0,
+    provider_used TEXT NOT NULL DEFAULT 'Gemini'
 );
 CREATE TABLE IF NOT EXISTS audit_findings (
     finding_id TEXT PRIMARY KEY,
@@ -134,6 +135,10 @@ def initialize_database():
             if "api_request_count" not in audit_columns:
                 connection.execute(
                     "ALTER TABLE audits ADD COLUMN api_request_count INTEGER NOT NULL DEFAULT 0"
+                )
+            if "provider_used" not in audit_columns:
+                connection.execute(
+                    "ALTER TABLE audits ADD COLUMN provider_used TEXT NOT NULL DEFAULT 'Gemini'"
                 )
             connection.commit()
     except (sqlite3.Error, OSError) as exc:

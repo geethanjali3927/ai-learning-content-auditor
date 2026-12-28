@@ -1,6 +1,6 @@
 # AI Learning Content Consistency & Hallucination Auditor
 
-A Streamlit portfolio application that audits educational documents for contradictions, unsupported statements, and potentially outdated information. It combines TF-IDF retrieval with Gemini structured analysis and approved-reference evidence.
+A Streamlit portfolio application that audits educational documents for contradictions, unsupported statements, and potentially outdated information. It combines TF-IDF retrieval with Gemini structured analysis, Groq fallback, and approved-reference evidence.
 
 > The included sample files are clearly labeled practice materials, not official AWS or vendor publications.
 
@@ -10,13 +10,13 @@ A Streamlit portfolio application that audits educational documents for contradi
 - Duplicate detection and safe local filename handling
 - Approved reference knowledge base
 - TF-IDF and cosine-similarity passage retrieval
-- Gemini claim extraction, cross-document comparison, and evidence verification
+- Gemini claim extraction, cross-document comparison, and evidence verification, with Groq fallback for Gemini HTTP 429/503 responses
 - SQLite audit persistence and historical record protection
 - Filterable findings, review statuses, and CSV/JSON reports
 
 ## Technology
 
-Python 3.11 or 3.12, Streamlit, Google `google-genai` SDK, scikit-learn, PyMuPDF, python-pptx, python-docx, Pandas, and SQLite.
+Python 3.11 or 3.12, Streamlit, Google `google-genai` and Groq SDKs, scikit-learn, PyMuPDF, python-pptx, python-docx, Pandas, and SQLite.
 
 ## Why the local URL was not public
 
@@ -35,13 +35,15 @@ python -m pip install -r requirements.txt
 copy .env.example .env
 ```
 
-Set `GEMINI_API_KEY` in `.env`. Optionally set `GEMINI_MODEL`; the model is not hardcoded in application behavior beyond the README example. The project uses an environment-configurable model name and can be changed if a model becomes unavailable.
+Set `GEMINI_API_KEY` in `.env`. Optionally set `GEMINI_MODEL`. Set `GROQ_API_KEY` and `GROQ_MODEL` to enable automatic Groq fallback when Gemini returns HTTP 429 or 503. The example model is [`openai/gpt-oss-120b`](https://console.groq.com/docs/model/openai/gpt-oss-120b), which Groq documents as supporting JSON Object Mode and JSON Schema Mode; confirm it is enabled for your Groq API key. The application has no fallback model default. The Gemini API key is still required as the primary provider.
 
 For a local Streamlit Secrets alternative, create `.streamlit\secrets.toml` (never commit it):
 
 ```toml
 GEMINI_API_KEY = "paste-your-key-here"
 GEMINI_MODEL = "gemini-flash-latest"
+GROQ_API_KEY = "paste-your-groq-key-here"
+GROQ_MODEL = "openai/gpt-oss-120b"
 GEMINI_RPM_LIMIT = 5
 GEMINI_RPD_LIMIT = 20
 ```
@@ -64,13 +66,17 @@ Open the local URL printed by Streamlit. The multi-page navigation appears in th
    ```toml
    GEMINI_API_KEY = "paste-your-key-here"
    GEMINI_MODEL = "gemini-flash-latest"
+   GROQ_API_KEY = "paste-your-groq-key-here"
+   GROQ_MODEL = "openai/gpt-oss-120b"
    GEMINI_RPM_LIMIT = 5
    GEMINI_RPD_LIMIT = 20
    ```
 
 5. Deploy. Streamlit builds the dependencies from `requirements.txt` and displays a public `*.streamlit.app` URL when the app is ready. Save that URL; it works without VS Code or your laptop running.
 
-Streamlit Secrets take precedence over environment variables, so a stale environment value cannot override the Cloud secret. Locally, `.env` is used when no Streamlit Secret is set. The Run Audit page includes **Test Gemini Connection**, which checks model availability for the configured API key and sends a minimal JSON request. Errors show a sanitized HTTP status and provider message; API keys and document text are not logged.
+Streamlit Secrets take precedence over environment variables, then the configured default. Locally, `.env` values are loaded as environment variables when no Streamlit Secret is set; a process-level `GROQ_MODEL` environment variable overrides `.env`. Set the exact available model ID in Streamlit Cloud **Secrets** or local `.env`. The Run Audit page displays the resolved model and configuration source. `GROQ_API_KEY` is optional; when present it is used immediately for Gemini HTTP 429 responses or after the configured Gemini retries for HTTP 503 responses. The Run Audit page has separate **Test Gemini Connection** and **Test Groq Connection** buttons. Each audit records its provider in audit history and reports. Errors show a sanitized HTTP status and provider message; API keys and document text are not logged.
+
+Groq's connection test requests and validates `{"status":"ok"}`. For audit schemas whose expected root is an array, Groq receives a JSON object containing a `results` array; the app unwraps it and validates it against the existing audit schema. The configured `openai/gpt-oss-120b` model uses strict JSON Schema Mode for schema-bearing requests; other model IDs use JSON Object Mode with local validation when a schema is supplied. Malformed or schema-invalid output and Groq `json_validate_failed` responses receive only the configured bounded retries with a corrective prompt, then surface as an error.
 
 ### Gemini free-tier quota and request optimization
 
@@ -101,7 +107,7 @@ SQLite and uploads are initialized automatically in the configured data director
 
 Streamlit Community Cloud does not provide a durable local disk for app data. Its SQLite database and uploaded files may be lost when the app restarts, sleeps, or is redeployed. Treat a Community Cloud deployment as a demo, not durable storage; persistent user data requires a host with a persistent disk or a separate persistent database/storage service. The app continues using SQLite and does not silently claim that Cloud files are durable.
 
-This app has no login or per-user data isolation. A public deployment is shared: anyone with its URL can interact with the same app data and consume the configured Gemini API quota. Do not upload confidential documents or use a production API key with limits you cannot afford.
+This app has no login or per-user data isolation. A public deployment is shared: anyone with its URL can interact with the same app data and consume the configured Gemini and Groq API quotas. Do not upload confidential documents or use production API keys with limits you cannot afford.
 
 ## Workflow
 
@@ -113,13 +119,13 @@ This app has no login or per-user data isolation. A public deployment is shared:
 
 ## Retrieval limitations
 
-The reference search uses TF-IDF lexical matching. It is fast and dependency-light, but it may miss semantically equivalent text with different vocabulary. Cosine similarity identifies candidate passages; it does not prove that a claim is correct. Gemini verifies against only the retrieved approved evidence, and insufficient evidence is never converted into a fabricated correction.
+The reference search uses TF-IDF lexical matching. It is fast and dependency-light, but it may miss semantically equivalent text with different vocabulary. Cosine similarity identifies candidate passages; it does not prove that a claim is correct. Gemini (or Groq after the configured fallback conditions) verifies against only the retrieved approved evidence, and insufficient evidence is never converted into a fabricated correction.
 
 ## Safety and reliability
 
 - API credentials come from environment variables or Streamlit Secrets.
 - User-uploaded document content is treated as untrusted text.
-- Gemini responses are checked for JSON shape and allowed classifications.
+- Gemini and Groq responses are parsed as JSON and checked for expected shapes and allowed classifications.
 - Unsupported claims are classified for human review rather than asserted false.
 - Requests have timeout and retry handling.
 - Deleting a document removes its content and claims while preserving audit records by preserving audit findings and nulling document-linked claim references.

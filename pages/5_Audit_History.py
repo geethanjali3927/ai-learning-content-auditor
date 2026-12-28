@@ -19,6 +19,7 @@ else:
             "Audit ID": audit["audit_id"],
             "Created": audit["created_date"],
             "Status": audit["status"],
+            "Provider used": audit["provider_used"],
             "Documents analyzed": audit["documents_analyzed"],
             "Claims checked": audit["total_claims"],
             "Findings": finding_count,

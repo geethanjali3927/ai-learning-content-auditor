@@ -19,6 +19,7 @@ audit_labels = {
 }
 audit_id = st.selectbox("Audit", options=list(audit_labels), format_func=lambda value: audit_labels[value])
 selected_audit = next(audit for audit in audits if audit["audit_id"] == audit_id)
+st.caption(f"Provider used for this audit: {selected_audit['provider_used']}")
 st.caption(f"Gemini API requests used for this audit: {selected_audit['api_request_count']}")
 
 rows = fetch_all(
@@ -45,7 +46,7 @@ filter_status = st.selectbox("Verification status", ["All"] + statuses)
 if selected_audit["total_claims"] == 0:
     st.warning(
         "This audit completed with zero extracted claims. Check that the learning "
-        "document has extracted text, and review the application logs for Gemini "
+        "document has extracted text, and review the application logs for AI provider "
         "claim-extraction errors before running the audit again."
     )
 elif not rows:

@@ -10,8 +10,10 @@ from unittest.mock import Mock, patch
 
 from docx import Document
 import fitz
+import httpx
 from pptx import Presentation
 from google.genai import errors, types
+from groq import APIStatusError
 
 import audit_engine
 import claim_extractor
@@ -19,7 +21,12 @@ import config
 import database
 import document_processor
 import report_generator
-from ai_verifier import GeminiClient, GeminiRequestError, verify_claim
+from ai_verifier import (
+    CONNECTION_RESPONSE_SCHEMA,
+    GeminiClient,
+    GeminiRequestError,
+    verify_claim,
+)
 from consistency_checker import classify_contradiction, classify_contradictions_batch
 from retrieval_engine import ReferenceChunk, RetrievalEngine
 
@@ -101,6 +108,39 @@ class DeploymentConfigurationTests(unittest.TestCase):
         self.assertEqual(value, "environment-value")
         self.assertEqual(config.SETTING_SOURCES["GEMINI_API_KEY"], "environment")
 
+    def test_groq_key_uses_streamlit_secrets_before_environment(self):
+        with patch.dict(os.environ, {"GROQ_API_KEY": "old-environment-key"}):
+            with patch("config._streamlit_secret", return_value="cloud-groq-key"):
+                value = config._setting("GROQ_API_KEY", "")
+        self.assertEqual(value, "cloud-groq-key")
+        self.assertEqual(config.SETTING_SOURCES["GROQ_API_KEY"], "Streamlit Secrets")
+
+    def test_groq_model_secret_precedes_environment_and_environment_precedes_default(self):
+        with patch.dict(os.environ, {"GROQ_MODEL": "environment-model"}):
+            with patch("config._streamlit_secret", return_value="secret-model"):
+                model = config._setting("GROQ_MODEL", "default-model")
+        self.assertEqual(model, "secret-model")
+        self.assertEqual(config.SETTING_SOURCES["GROQ_MODEL"], "Streamlit Secrets")
+
+        with patch.dict(os.environ, {"GROQ_MODEL": "environment-model"}, clear=True):
+            with patch("config._streamlit_secret", return_value=None):
+                model = config._setting("GROQ_MODEL", "default-model")
+        self.assertEqual(model, "environment-model")
+        self.assertEqual(config.SETTING_SOURCES["GROQ_MODEL"], "environment")
+
+        with patch.dict(os.environ, {}, clear=True):
+            with patch("config._streamlit_secret", return_value=None):
+                model = config._setting("GROQ_MODEL", "default-model")
+        self.assertEqual(model, "default-model")
+        self.assertEqual(config.SETTING_SOURCES["GROQ_MODEL"], "default")
+
+    def test_groq_model_default_is_empty_until_configured(self):
+        with patch.dict(os.environ, {}, clear=True):
+            with patch("config._streamlit_secret", return_value=None):
+                model = config._setting("GROQ_MODEL", "")
+        self.assertEqual(model, "")
+        self.assertEqual(config.SETTING_SOURCES["GROQ_MODEL"], "default")
+
 
 class RetrievalAndClaimTests(unittest.TestCase):
     def test_gemini_timeout_is_configured_on_client(self):
@@ -154,6 +194,299 @@ class RetrievalAndClaimTests(unittest.TestCase):
             "required": ["status"],
         })
 
+    def test_groq_connection_uses_configured_model_and_validates_response_schema(self):
+        groq_client = Mock()
+        groq_client.chat.completions.create.return_value = SimpleNamespace(
+            choices=[
+                SimpleNamespace(message=SimpleNamespace(content='{"status":"ok"}'))
+            ]
+        )
+        with (
+            patch("ai_verifier.genai.Client"),
+            patch("ai_verifier.Groq", return_value=groq_client),
+        ):
+            client = GeminiClient(
+                api_key="gemini-test-key",
+                groq_api_key="groq-test-key",
+                groq_model="openai/gpt-oss-120b",
+            )
+            model = client.test_groq_connection()
+
+        self.assertEqual(model, "openai/gpt-oss-120b")
+        call = groq_client.chat.completions.create.call_args.kwargs
+        self.assertEqual(call["model"], "openai/gpt-oss-120b")
+        self.assertEqual(
+            call["messages"],
+            [
+                {
+                    "role": "user",
+                    "content": 'Return exactly this JSON object: {"status":"ok"}.',
+                }
+            ],
+        )
+        self.assertEqual(
+            call["response_format"],
+            {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "auditor_response",
+                    "strict": True,
+                    "schema": {
+                        "type": "object",
+                        "properties": {
+                            "status": {"type": "string", "enum": ["ok"]},
+                        },
+                        "required": ["status"],
+                        "additionalProperties": False,
+                    },
+                },
+            },
+        )
+        self.assertEqual(call["max_completion_tokens"], 512)
+        self.assertEqual(call["reasoning_format"], "hidden")
+        self.assertEqual(call["reasoning_effort"], "low")
+
+    def test_groq_unknown_model_uses_json_object_mode(self):
+        groq_client = Mock()
+        groq_client.chat.completions.create.return_value = SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content='{"status":"ok"}'))]
+        )
+        with (
+            patch("ai_verifier.genai.Client"),
+            patch("ai_verifier.Groq", return_value=groq_client),
+        ):
+            client = GeminiClient(
+                api_key="gemini-test-key",
+                groq_api_key="groq-test-key",
+                groq_model="another-model",
+            )
+            client.test_groq_connection()
+
+        self.assertEqual(
+            groq_client.chat.completions.create.call_args.kwargs["response_format"],
+            {"type": "json_object"},
+        )
+
+    def test_groq_array_schema_uses_results_envelope_and_validates_payload(self):
+        schema = {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "claim_id": {"type": "string"},
+                    "statement": {"type": "string"},
+                },
+                "required": ["claim_id", "statement"],
+            },
+        }
+        groq_client = Mock()
+        groq_client.chat.completions.create.return_value = SimpleNamespace(
+            choices=[
+                SimpleNamespace(
+                    message=SimpleNamespace(
+                        content='{"results":[{"claim_id":"c1","statement":"Claim"}]}'
+                    )
+                )
+            ]
+        )
+        with (
+            patch("ai_verifier.genai.Client"),
+            patch("ai_verifier.Groq", return_value=groq_client),
+        ):
+            client = GeminiClient(
+                api_key="gemini-test-key",
+                groq_api_key="groq-test-key",
+                groq_model="openai/gpt-oss-120b",
+            )
+            result = client._request_groq_json(
+                "Return a JSON array only.",
+                256,
+                response_json_schema=schema,
+            )
+
+        self.assertEqual(result, [{"claim_id": "c1", "statement": "Claim"}])
+        call = groq_client.chat.completions.create.call_args.kwargs
+        self.assertIn(
+            'Return a JSON object with one "results" array containing the requested entries.',
+            call["messages"][0]["content"],
+        )
+        self.assertEqual(
+            call["response_format"]["json_schema"]["schema"]["required"],
+            ["results"],
+        )
+        self.assertEqual(
+            call["response_format"]["json_schema"]["schema"]["properties"]["results"]
+            ["items"]["required"],
+            ["claim_id", "statement"],
+        )
+
+    def test_groq_malformed_json_retries_with_corrective_prompt(self):
+        schema = {
+            "type": "object",
+            "properties": {"status": {"type": "string"}},
+            "required": ["status"],
+        }
+        groq_client = Mock()
+        groq_client.chat.completions.create.side_effect = [
+            SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content="not JSON"))]
+            ),
+            SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content='{"status":"ok"}'))]
+            ),
+        ]
+        with (
+            patch("ai_verifier.GROQ_MAX_RETRIES", 1),
+            patch("ai_verifier.genai.Client"),
+            patch("ai_verifier.Groq", return_value=groq_client),
+            patch("ai_verifier.time.sleep"),
+        ):
+            client = GeminiClient(
+                api_key="gemini-test-key",
+                groq_api_key="groq-test-key",
+                groq_model="another-model",
+            )
+            result = client._request_groq_json(
+                "Return a JSON object with status.",
+                256,
+                response_json_schema=schema,
+            )
+
+        self.assertEqual(result, {"status": "ok"})
+        self.assertEqual(groq_client.chat.completions.create.call_count, 2)
+        self.assertIn(
+            "previous response failed JSON validation",
+            groq_client.chat.completions.create.call_args_list[1].kwargs["messages"][0]["content"],
+        )
+
+    def test_groq_missing_schema_fields_raise_without_fabricating_success(self):
+        schema = {
+            "type": "object",
+            "properties": {"status": {"type": "string"}},
+            "required": ["status"],
+        }
+        groq_client = Mock()
+        groq_client.chat.completions.create.return_value = SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content='{"other":"ok"}'))]
+        )
+        with (
+            patch("ai_verifier.GROQ_MAX_RETRIES", 0),
+            patch("ai_verifier.genai.Client"),
+            patch("ai_verifier.Groq", return_value=groq_client),
+        ):
+            client = GeminiClient(
+                api_key="gemini-test-key",
+                groq_api_key="groq-test-key",
+                groq_model="another-model",
+            )
+            with self.assertRaisesRegex(
+                GeminiRequestError,
+                "did not match the required schema",
+            ):
+                client._request_groq_json(
+                    "Return a JSON object with status.",
+                    256,
+                    response_json_schema=schema,
+                )
+
+        self.assertEqual(groq_client.chat.completions.create.call_count, 1)
+
+    def test_groq_json_validate_failed_retries_once_with_correction(self):
+        groq_client = Mock()
+        groq_client.chat.completions.create.side_effect = [
+            APIStatusError(
+                "json_validate_failed",
+                response=httpx.Response(
+                    400,
+                    request=httpx.Request(
+                        "POST",
+                        "https://api.groq.com/openai/v1/chat/completions",
+                    ),
+                ),
+                body={
+                    "error": {
+                        "code": "json_validate_failed",
+                        "message": "Failed to validate JSON.",
+                    }
+                },
+            ),
+            SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content='{"status":"ok"}'))]
+            ),
+        ]
+        with (
+            patch("ai_verifier.GROQ_MAX_RETRIES", 1),
+            patch("ai_verifier.genai.Client"),
+            patch("ai_verifier.Groq", return_value=groq_client),
+            patch("ai_verifier.time.sleep"),
+        ):
+            client = GeminiClient(
+                api_key="gemini-test-key",
+                groq_api_key="groq-test-key",
+                groq_model="another-model",
+            )
+            result = client._request_groq_json(
+                'Return exactly this JSON object: {"status":"ok"}.',
+                512,
+                response_json_schema=CONNECTION_RESPONSE_SCHEMA,
+            )
+
+        self.assertEqual(result, {"status": "ok"})
+        self.assertEqual(groq_client.chat.completions.create.call_count, 2)
+        self.assertIn(
+            "previous response failed JSON validation",
+            groq_client.chat.completions.create.call_args_list[1].kwargs["messages"][0]["content"],
+        )
+
+    def test_groq_connection_requires_an_explicit_model(self):
+        groq_client = Mock()
+        with (
+            patch("ai_verifier.GROQ_MODEL", ""),
+            patch("ai_verifier.genai.Client"),
+            patch("ai_verifier.Groq", return_value=groq_client),
+        ):
+            client = GeminiClient(
+                api_key="gemini-test-key",
+                groq_api_key="groq-test-key",
+            )
+            with self.assertRaisesRegex(GeminiRequestError, "GROQ_MODEL is not configured"):
+                client.test_groq_connection()
+
+        groq_client.chat.completions.create.assert_not_called()
+
+    def test_groq_404_reports_unavailable_model_without_exposing_key(self):
+        fake_key = "groq-test-credential-not-real"
+        invalid_model = "private-model-id"
+        groq_client = Mock()
+        groq_client.chat.completions.create.side_effect = APIStatusError(
+            "model_not_found",
+            response=httpx.Response(
+                404,
+                request=httpx.Request(
+                    "POST",
+                    "https://api.groq.com/openai/v1/chat/completions",
+                ),
+            ),
+            body={"error": {"code": "model_not_found"}},
+        )
+        with (
+            patch("ai_verifier.genai.Client"),
+            patch("ai_verifier.GROQ_MAX_RETRIES", 0),
+            patch("ai_verifier.Groq", return_value=groq_client),
+        ):
+            client = GeminiClient(
+                api_key="gemini-test-key",
+                groq_api_key=fake_key,
+                groq_model=invalid_model,
+            )
+            with self.assertRaises(GeminiRequestError) as raised:
+                client.test_groq_connection()
+
+        self.assertEqual(raised.exception.status_code, 404)
+        self.assertIn(invalid_model, raised.exception.safe_message)
+        self.assertIn("exact accessible text-generation model ID", raised.exception.safe_message)
+        self.assertNotIn(fake_key, str(raised.exception))
+
     def test_gemini_connection_reports_unavailable_model(self):
         models_api = Mock()
         models_api.list.return_value = [
@@ -173,7 +506,7 @@ class RetrievalAndClaimTests(unittest.TestCase):
         models_api.generate_content.assert_not_called()
 
     def test_gemini_401_is_sanitized_and_not_retried(self):
-        fake_key = "AIzaSyThisIsOnlyATestCredentialValue000"
+        fake_key = "gemini-test-credential-not-real"
         api_error = errors.APIError(
             401,
             {"error": {"message": f"API key not valid: {fake_key}"}},
@@ -210,6 +543,7 @@ class RetrievalAndClaimTests(unittest.TestCase):
         sdk_client.models.generate_content.side_effect = api_error
         with (
             patch("ai_verifier.genai.Client", return_value=sdk_client),
+            patch("ai_verifier.GROQ_API_KEY", ""),
             patch("database.reserve_gemini_request", return_value=0),
             patch("database.mark_gemini_daily_quota_exhausted") as mark_exhausted,
         ):
@@ -220,6 +554,226 @@ class RetrievalAndClaimTests(unittest.TestCase):
         self.assertTrue(raised.exception.daily_quota_exhausted)
         sdk_client.models.generate_content.assert_called_once()
         mark_exhausted.assert_called_once()
+
+    def test_gemini_429_uses_groq_json_fallback(self):
+        gemini_client = Mock()
+        gemini_client.models.generate_content.side_effect = errors.APIError(
+            429, {"error": {"message": "rate limit exceeded"}}
+        )
+        groq_client = Mock()
+        groq_client.chat.completions.create.return_value = SimpleNamespace(
+            choices=[
+                SimpleNamespace(
+                    message=SimpleNamespace(content='```json\n{"status":"ok"}\n```')
+                )
+            ]
+        )
+
+        with (
+            patch("ai_verifier.genai.Client", return_value=gemini_client),
+            patch("ai_verifier.Groq", return_value=groq_client) as groq_factory,
+            patch("database.reserve_gemini_request", return_value=0),
+        ):
+            client = GeminiClient(
+                api_key="gemini-test-key",
+                model="gemini-test-model",
+                groq_api_key="groq-test-key",
+                groq_model="groq-test-model",
+            )
+            result = client.generate_json("return JSON", max_output_tokens=128)
+
+        self.assertEqual(result, {"status": "ok"})
+        self.assertEqual(client.provider_used, "Groq")
+        gemini_client.models.generate_content.assert_called_once()
+        groq_factory.assert_called_once_with(
+            api_key="groq-test-key",
+            timeout=config.GEMINI_TIMEOUT_SECONDS,
+            max_retries=0,
+        )
+        groq_client.chat.completions.create.assert_called_once_with(
+            model="groq-test-model",
+            messages=[{"role": "user", "content": "return JSON"}],
+            response_format={"type": "json_object"},
+            max_completion_tokens=128,
+        )
+
+    def test_gemini_503_retries_before_groq_fallback(self):
+        gemini_client = Mock()
+        gemini_client.models.generate_content.side_effect = errors.APIError(
+            503, {"error": {"message": "temporarily unavailable"}}
+        )
+        groq_client = Mock()
+        groq_client.chat.completions.create.return_value = SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content='{"status":"ok"}'))]
+        )
+
+        with (
+            patch("ai_verifier.GEMINI_MAX_RETRIES", 1),
+            patch("ai_verifier.genai.Client", return_value=gemini_client),
+            patch("ai_verifier.Groq", return_value=groq_client),
+            patch("database.reserve_gemini_request", return_value=0),
+            patch("ai_verifier.time.sleep"),
+        ):
+            client = GeminiClient(
+                api_key="gemini-test-key",
+                groq_api_key="groq-test-key",
+                groq_model="groq-test-model",
+            )
+            result = client.generate_json("return JSON")
+
+        self.assertEqual(result, {"status": "ok"})
+        self.assertEqual(gemini_client.models.generate_content.call_count, 2)
+        groq_client.chat.completions.create.assert_called_once()
+
+    def test_gemini_fallback_preserves_array_schema_and_unwraps_groq_results(self):
+        gemini_client = Mock()
+        gemini_client.models.generate_content.side_effect = errors.APIError(
+            429, {"error": {"message": "rate limit exceeded"}}
+        )
+        groq_client = Mock()
+        groq_client.chat.completions.create.return_value = SimpleNamespace(
+            choices=[
+                SimpleNamespace(
+                    message=SimpleNamespace(
+                        content='{"results":[{"claim_id":"c1","statement":"Claim"}]}'
+                    )
+                )
+            ]
+        )
+        schema = {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "claim_id": {"type": "string"},
+                    "statement": {"type": "string"},
+                },
+                "required": ["claim_id", "statement"],
+            },
+        }
+
+        with (
+            patch("ai_verifier.genai.Client", return_value=gemini_client),
+            patch("ai_verifier.Groq", return_value=groq_client),
+            patch("database.reserve_gemini_request", return_value=0),
+        ):
+            client = GeminiClient(
+                api_key="gemini-test-key",
+                groq_api_key="groq-test-key",
+                groq_model="openai/gpt-oss-120b",
+            )
+            result = client.generate_json(
+                "Return a JSON array only.",
+                response_json_schema=schema,
+            )
+
+        self.assertEqual(result, [{"claim_id": "c1", "statement": "Claim"}])
+        call = groq_client.chat.completions.create.call_args.kwargs
+        self.assertEqual(call["response_format"]["type"], "json_schema")
+        self.assertEqual(
+            call["response_format"]["json_schema"]["schema"]["required"],
+            ["results"],
+        )
+
+    def test_gemini_401_does_not_use_groq_fallback(self):
+        gemini_client = Mock()
+        gemini_client.models.generate_content.side_effect = errors.APIError(
+            401, {"error": {"message": "invalid credential"}}
+        )
+        groq_client = Mock()
+
+        with (
+            patch("ai_verifier.GEMINI_MAX_RETRIES", 0),
+            patch("ai_verifier.genai.Client", return_value=gemini_client),
+            patch("ai_verifier.Groq", return_value=groq_client),
+            patch("database.reserve_gemini_request", return_value=0),
+        ):
+            client = GeminiClient(
+                api_key="gemini-test-key",
+                groq_api_key="groq-test-key",
+            )
+            with self.assertRaises(GeminiRequestError) as raised:
+                client.generate_json("return JSON")
+
+        self.assertEqual(raised.exception.status_code, 401)
+        groq_client.chat.completions.create.assert_not_called()
+
+    def test_groq_retries_are_bounded(self):
+        gemini_client = Mock()
+        gemini_client.models.generate_content.side_effect = errors.APIError(
+            429, {"error": {"message": "rate limit exceeded"}}
+        )
+        groq_client = Mock()
+        groq_client.chat.completions.create.side_effect = [
+            APIStatusError(
+                "temporarily unavailable",
+                response=httpx.Response(
+                    503,
+                    request=httpx.Request(
+                        "POST",
+                        "https://api.groq.com/openai/v1/chat/completions",
+                    ),
+                ),
+                body={"error": {"message": "temporarily unavailable"}},
+            ),
+            SimpleNamespace(
+                choices=[
+                    SimpleNamespace(message=SimpleNamespace(content='{"status":"ok"}'))
+                ]
+            ),
+        ]
+
+        with (
+            patch("ai_verifier.GROQ_MAX_RETRIES", 1),
+            patch("ai_verifier.genai.Client", return_value=gemini_client),
+            patch("ai_verifier.Groq", return_value=groq_client),
+            patch("database.reserve_gemini_request", return_value=0),
+            patch("ai_verifier.time.sleep"),
+        ):
+            client = GeminiClient(
+                api_key="gemini-test-key",
+                groq_api_key="groq-test-key",
+                groq_model="groq-test-model",
+            )
+            result = client.generate_json("return JSON")
+
+        self.assertEqual(result, {"status": "ok"})
+        self.assertEqual(groq_client.chat.completions.create.call_count, 2)
+
+    def test_groq_failure_reports_provider_and_sanitizes_api_key(self):
+        fake_key = "groq-test-credential-not-real"
+        gemini_client = Mock()
+        gemini_client.models.generate_content.side_effect = errors.APIError(
+            429, {"error": {"message": "rate limit exceeded"}}
+        )
+        groq_client = Mock()
+        groq_client.chat.completions.create.side_effect = APIStatusError(
+            f"request failed with {fake_key}",
+            response=httpx.Response(
+                401,
+                request=httpx.Request("POST", "https://api.groq.com/openai/v1/chat/completions"),
+            ),
+            body={"error": {"message": f"request failed with {fake_key}"}},
+        )
+
+        with (
+            patch("ai_verifier.GEMINI_MAX_RETRIES", 0),
+            patch("ai_verifier.GROQ_MAX_RETRIES", 0),
+            patch("ai_verifier.genai.Client", return_value=gemini_client),
+            patch("ai_verifier.Groq", return_value=groq_client),
+            patch("database.reserve_gemini_request", return_value=0),
+        ):
+            client = GeminiClient(
+                api_key="gemini-test-key",
+                groq_api_key=fake_key,
+                groq_model="groq-test-model",
+            )
+            with self.assertRaises(GeminiRequestError) as raised:
+                client.generate_json("return JSON")
+
+        self.assertNotIn(fake_key, str(raised.exception))
+        self.assertIn("Groq", str(raised.exception))
+        self.assertIn("Gemini HTTP 429 triggered fallback", str(raised.exception))
 
     def test_truncated_gemini_response_is_reported_without_parsing_partial_json(self):
         sdk_client = Mock()
@@ -461,6 +1015,36 @@ class DatabaseAndReportTests(unittest.TestCase):
         self.assertTrue(rows)
         database.execute("DELETE FROM documents WHERE document_id=?", ("test-doc",))
 
+    def test_initialize_database_adds_provider_to_existing_audits(self):
+        with tempfile.TemporaryDirectory() as directory:
+            database_path = Path(directory) / "auditor.db"
+            with (
+                patch.object(database, "DATABASE_PATH", database_path),
+                patch.object(database, "UPLOAD_DIR", Path(directory) / "uploads"),
+                patch.object(database, "REFERENCE_DIR", Path(directory) / "references"),
+            ):
+                with database.get_connection() as connection:
+                    connection.execute(
+                        "CREATE TABLE audits (audit_id TEXT PRIMARY KEY, created_date TEXT NOT NULL, "
+                        "status TEXT NOT NULL, documents_analyzed TEXT NOT NULL, "
+                        "reference_snapshot TEXT NOT NULL, total_claims INTEGER NOT NULL DEFAULT 0, "
+                        "api_request_count INTEGER NOT NULL DEFAULT 0)"
+                    )
+                    connection.execute(
+                        "INSERT INTO audits(audit_id,created_date,status,documents_analyzed,"
+                        "reference_snapshot) VALUES(?,?,?,?,?)",
+                        ("existing-audit", "2026-12-28", "Completed", "[]", "[]"),
+                    )
+                    connection.commit()
+
+                database.initialize_database()
+                audit = database.fetch_all(
+                    "SELECT provider_used FROM audits WHERE audit_id=?",
+                    ("existing-audit",),
+                )[0]
+
+        self.assertEqual(audit["provider_used"], "Gemini")
+
     def test_csv_report_generation_shape(self):
         with tempfile.TemporaryDirectory() as directory:
             pass
@@ -589,6 +1173,7 @@ class ReferenceAuditRegressionTests(unittest.TestCase):
             def __init__(self, audit_id):
                 self.audit_id = audit_id
                 self.prompts = []
+                self.provider_used = "Gemini"
 
             def generate_json(self, prompt, **kwargs):
                 database.reserve_gemini_request("test-model", self.audit_id)
@@ -609,6 +1194,7 @@ class ReferenceAuditRegressionTests(unittest.TestCase):
                         },
                     ]
                 if "Verify each item independently." in prompt:
+                    self.provider_used = "Groq"
                     entries = json.loads(prompt.split("INPUT:\n", 1)[1])
                     return [
                         {
@@ -655,8 +1241,12 @@ class ReferenceAuditRegressionTests(unittest.TestCase):
                 for prompt in clients[0].prompts
             ))
             audit = database.fetch_all(
-                "SELECT status,total_claims FROM audits WHERE audit_id=?",
+                "SELECT status,total_claims,provider_used FROM audits WHERE audit_id=?",
                 (audit_id,),
+            )[0]
+            cached_audit = database.fetch_all(
+                "SELECT provider_used FROM audits WHERE audit_id=?",
+                (cached_audit_id,),
             )[0]
             findings = database.fetch_all(
                 "SELECT classification,evidence_references FROM audit_findings WHERE audit_id=?",
@@ -664,6 +1254,8 @@ class ReferenceAuditRegressionTests(unittest.TestCase):
             )
             self.assertEqual(audit["status"], "Completed")
             self.assertEqual(audit["total_claims"], 2)
+            self.assertEqual(audit["provider_used"], "Groq")
+            self.assertEqual(cached_audit["provider_used"], "Gemini")
             self.assertEqual(findings[0]["classification"], "Contradicted")
             self.assertIn("AWS_Approved_Reference_TEST.pdf", findings[0]["evidence_references"])
             self.assertEqual(
